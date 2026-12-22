@@ -1,21 +1,16 @@
-# Gradle
-.gradle/
-build/
-**/build/
-
-# Android
-local.properties
-.cxx/
-.externalNativeBuild/
-captures/
-*.apk
-*.aab
-
-# IDE
-.idea/
 *.iml
+.gradle
+/local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
 .DS_Store
-
-# Ignore JAR files, except the Gradle Wrapper bootstrap JAR
-*.jar
-!gradle/wrapper/gradle-wrapper.jar
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+gradle/wrapper/gradle-wrapper.jar
