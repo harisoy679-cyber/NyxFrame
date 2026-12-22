@@ -57,11 +57,13 @@ class CameraController(private val context: Context, lens: Int = 0) {
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
     private var preview: Surface? = null
+    @Volatile private var closed = false
     private val images = LinkedBlockingQueue<Image>()
 
     fun frames(seconds: Double) = if (manual) ceil(seconds / maxExposure - 1e-6).toInt().coerceIn(1, 450) else 16
 
     fun open(texture: SurfaceTexture, onState: (String) -> Unit) {
+        check(!closed) { "CameraController sudah ditutup; buat controller baru" }
         val format = if (raw) ImageFormat.RAW_SENSOR else ImageFormat.JPEG
         val sizes = (map.getOutputSizes(format) ?: emptyArray()) + (map.getHighResolutionOutputSizes(format) ?: emptyArray())
         val size = sizes.maxByOrNull { it.width.toLong() * it.height }
@@ -72,14 +74,31 @@ class CameraController(private val context: Context, lens: Int = 0) {
         texture.setDefaultBufferSize(view.width, view.height)
         preview = Surface(texture)
         reader = ImageReader.newInstance(size.width, size.height, format, 2).apply {
-            setOnImageAvailableListener({ r -> r.acquireNextImage()?.let { images.put(it) } }, handler)
+            setOnImageAvailableListener({ r ->
+                if (closed) {
+                    try { r.acquireNextImage()?.close() } catch (_: Exception) {}
+                } else {
+                    try {
+                        val image = r.acquireNextImage()
+                        if (image != null && !images.offer(image)) image.close()
+                    } catch (_: IllegalStateException) {}
+                }
+            }, handler)
         }
         manager.openCamera(id, object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
+                if (closed) {
+                    camera.close()
+                    return
+                }
                 device = camera
                 @Suppress("DEPRECATION")
                 camera.createCaptureSession(listOf(preview!!, reader!!.surface), object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(s: CameraCaptureSession) {
+                        if (closed || device !== camera) {
+                            s.close()
+                            return
+                        }
                         session = s
                         Handler(Looper.getMainLooper()).post { onState("Siap") }
                     }
@@ -89,12 +108,26 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 }, handler)
             }
             override fun onDisconnected(camera: CameraDevice) {
+                if (device === camera) {
+                    session?.close()
+                    session = null
+                    device = null
+                }
                 camera.close()
-                Handler(Looper.getMainLooper()).post { onState("Kamera terputus") }
+                Handler(Looper.getMainLooper()).post {
+                    if (!closed) onState("Kamera terputus")
+                }
             }
             override fun onError(camera: CameraDevice, error: Int) {
+                if (device === camera) {
+                    session?.close()
+                    session = null
+                    device = null
+                }
                 camera.close()
-                Handler(Looper.getMainLooper()).post { onState("Kamera error $error") }
+                Handler(Looper.getMainLooper()).post {
+                    if (!closed) onState("Kamera error $error")
+                }
             }
         }, handler)
     }
@@ -385,19 +418,25 @@ class CameraController(private val context: Context, lens: Int = 0) {
     }
 
     fun close() {
-        try { session?.stopRepeating() } catch (_: Exception) {}
-        try { session?.close() } catch (_: Exception) {}
+        if (closed) return
+        closed = true
+        val oldSession = session
+        val oldDevice = device
+        val oldReader = reader
+        val oldPreview = preview
         session = null
-        try { device?.close() } catch (_: Exception) {}
         device = null
+        reader = null
+        preview = null
+        try { oldSession?.stopRepeating() } catch (_: Exception) {}
+        try { oldSession?.close() } catch (_: Exception) {}
+        try { oldDevice?.close() } catch (_: Exception) {}
         while (true) {
             val image = images.poll() ?: break
             try { image.close() } catch (_: Exception) {}
         }
-        try { reader?.close() } catch (_: Exception) {}
-        reader = null
-        try { preview?.release() } catch (_: Exception) {}
-        preview = null
+        try { oldReader?.close() } catch (_: Exception) {}
+        try { oldPreview?.release() } catch (_: Exception) {}
         thread.quitSafely()
     }
 }
