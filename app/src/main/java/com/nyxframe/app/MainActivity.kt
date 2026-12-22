@@ -2,6 +2,8 @@ package com.nyxframe.app
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.Intent
+import android.net.Uri
 import android.graphics.SurfaceTexture
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -80,6 +82,7 @@ private fun CameraScreen() {
     var grid by remember { mutableStateOf(prefs.getBoolean("grid", true)) }
     var texture by remember { mutableStateOf<TextureView?>(null) }
     var lastPhoto by remember { mutableStateOf<Bitmap?>(null) }
+    var lastPhotoUri by remember { mutableStateOf(prefs.getString("last_saved_uri", null)?.let { Uri.parse(it) }) }
     var histogram by remember { mutableStateOf(IntArray(32)) }
     var timer by remember { mutableIntStateOf(prefs.getInt("timer_seconds", 2).let { if (it in listOf(0, 2, 5, 10)) it else 2 }) }
     var menu by remember { mutableStateOf("") }
@@ -246,31 +249,6 @@ private fun CameraScreen() {
                         drawRect(accent, Offset(i * bar, size.height - height), Size(bar, height))
                     }
                 }
-                // Pratinjau foto terakhir di kanan bawah area kamera.
-                lastPhoto?.let { photo ->
-                    Box(
-                        Modifier.align(Alignment.BottomEnd).padding(12.dp)
-                            .size(width = 76.dp, height = 96.dp)
-                            .border(2.dp, accent, RoundedCornerShape(10.dp))
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xCC12141B))
-                    ) {
-                        Image(
-                            bitmap = photo.asImageBitmap(),
-                            contentDescription = "Pratinjau foto terakhir",
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop
-                        )
-                        Text(
-                            "TERAKHIR",
-                            color = Color.White,
-                            fontSize = 8.sp,
-                            modifier = Modifier.align(Alignment.BottomCenter)
-                                .fillMaxWidth().background(Color(0xAA000000)).padding(vertical = 2.dp),
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                        )
-                    }
-                }
             }
         }
         Column(Modifier.fillMaxWidth().background(panel, RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).padding(horizontal = 12.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -290,7 +268,7 @@ private fun CameraScreen() {
                 }
                 val count = c.frames(speeds[speed])
                 Text((if (!c.manual) "AUTO • $count frame" else if (count == 1) "EKSPOSUR MURNI • 1 frame" else "STACKING • $count frame") + " • maks sensor ${"%.2f".format(c.maxExposure)}s", color = text, fontSize = 11.sp)
-                Box(contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Canvas(Modifier.size(90.dp)) {
                     drawArc(accent, -90f, 360f * ring.value, false, style = androidx.compose.ui.graphics.drawscope.Stroke(5.dp.toPx()))
                 }
@@ -315,6 +293,10 @@ private fun CameraScreen() {
                             }
                             spin.cancel()
                             ring.snapTo(0f)
+                            c.lastSavedUri?.let { uri ->
+                                lastPhotoUri = uri
+                                prefs.edit().putString("last_saved_uri", uri.toString()).apply()
+                            }
                             // Simpan thumbnail internal agar tetap tampil setelah aplikasi dibuka kembali.
                             c.thumbnail?.let { source ->
                                 val preview = source.copy(Bitmap.Config.ARGB_8888, false)
@@ -329,6 +311,36 @@ private fun CameraScreen() {
                             busy = false
                         }
                     })
+                }
+                lastPhoto?.let { photo ->
+                    Box(
+                        Modifier.align(Alignment.CenterEnd)
+                            .padding(end = 18.dp)
+                            .size(width = 54.dp, height = 68.dp)
+                            .border(2.dp, accent, RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(Color(0xCC12141B))
+                            .clickable(enabled = lastPhotoUri != null && !busy) {
+                                val uri = lastPhotoUri
+                                if (uri != null) {
+                                    try {
+                                        val mime = context.contentResolver.getType(uri) ?: "*/*"
+                                        val viewIntent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+                                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        context.startActivity(Intent.createChooser(viewIntent, "Buka foto dengan"))
+                                    } catch (_: Exception) {
+                                        status = "Foto tidak dapat dibuka"
+                                    }
+                                }
+                            }
+                    ) {
+                        Image(
+                            bitmap = photo.asImageBitmap(),
+                            contentDescription = "Buka foto terakhir di Galeri",
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop
+                        )
+                    }
                 }
             }
         }
