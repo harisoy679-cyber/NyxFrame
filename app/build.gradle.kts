@@ -9,12 +9,14 @@ android {
         applicationId = "com.nyxframe.app"
         minSdk = 24
         targetSdk = 34
+        // Preserve the repository's existing app version for routine maintenance.
         versionCode = 3
         versionName = "3.0.0-Expert"
     }
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
@@ -35,7 +37,5 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.camera:camera-camera2:1.3.1")
-    implementation("androidx.camera:camera-lifecycle:1.3.1")
-    implementation("androidx.camera:camera-view:1.3.1")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
 }
