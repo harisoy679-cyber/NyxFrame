@@ -1,28 +1,24 @@
-# 🌌 NyxFrame 3.0.0 Expert
+# NyxFrame 3.5.1
 
-**Frame the Night.** Aplikasi kamera astrofotografi Android dengan kontrol Camera2.
+**Frame the Night.** Aplikasi kamera astrofotografi Android berbasis Camera2.
 
-## Fitur pada build ini
-- Preview kamera belakang dalam layout portrait.
-- Kontrol target shutter 1–45 detik, dibagi menjadi beberapa frame sesuai batas sensor.
-- Kontrol ISO dan fokus manual jika didukung perangkat.
-- Capture burst JPEG dengan indikator progres.
-- Mean stacking dasar dari frame JPEG yang berhasil diterima.
-- Hasil disimpan ke `Pictures/NyxFrame` pada Android 10 ke atas.
-- Preview kamera dipulihkan setelah proses capture.
-- Bilah status dan navigasi Android tetap terlihat.
+## Fitur
+- Preview kamera belakang dengan grid dan histogram sederhana.
+- Mode Astro untuk eksposur panjang dengan pemecahan menjadi beberapa frame sesuai batas sensor.
+- Kontrol shutter, ISO, fokus manual, dan white balance jika didukung perangkat.
+- Pemilihan kamera belakang lain jika tersedia.
+- Capture RAW_SENSOR dan penyimpanan DNG bila perangkat menyediakan output RAW; jika tidak, aplikasi menggunakan JPEG.
+- Penyelarasan bintang sederhana berbasis translasi pada frame RAW.
+- Mean stacking dasar dan penyimpanan ke Pictures/NyxFrame (Android 10+).
 
-## Batasan
-- Output saat ini JPEG; jalur DNG/RAW belum diimplementasikan secara aktif.
-- Stacking yang tersedia adalah rata-rata piksel (mean stack), **belum** melakukan star alignment, sigma-clipping, dark-frame calibration, atau registrasi bintang. Karena itu hasil belum setara aplikasi stacking astrofotografi khusus.
-- Shutter target panjang dibagi menjadi beberapa frame. Ini bukan satu eksposur native panjang dan tidak menjamin bintang tetap titik tanpa tracking.
-- Resolusi frame untuk proses stack dibatasi agar penggunaan memori lebih aman pada perangkat dengan RAM terbatas.
-- Build CI bukan pengganti pengujian kamera pada perangkat fisik. Periksa hasil GitHub Actions sebelum memasang APK.
+## Batasan penting
+- Target shutter panjang dapat dibagi menjadi beberapa eksposur; ini bukan satu eksposur native panjang.
+- Penyelarasan saat ini hanya translasi sederhana; belum mengoreksi rotasi, skala, distorsi optik, atau star trails.
+- Stacking menggunakan mean sederhana. Sigma clipping, dark/flat/bias calibration, hot-pixel rejection, dan pipeline debayer/warna khusus belum tersedia.
+- Untuk DNG hasil stacking, metadata sensor berasal dari frame terakhir. Kompatibilitas DNG dan kualitas hasil harus diuji pada perangkat fisik.
+- Tidak ada pemilih format manual; format dipilih otomatis sesuai dukungan RAW_SENSOR perangkat.
+- Opsi paksa eksposur panjang tidak dijamin diterima oleh semua sensor.
+- GitHub Actions build bukan pengganti uji kamera pada perangkat Android sebenarnya.
 
 ## Build
-Workflow **Android CI** membangun satu APK release untuk setiap push ke `main`.
-
-## Quick start
-1. Buka repositori ini di Android Studio.
-2. Sinkronkan Gradle.
-3. Jalankan pada perangkat Android dan berikan izin kamera.
+Workflow **Android CI** membangun APK release saat ada push ke `main`. Proyek menggunakan Android Gradle Plugin 8.2.0, Gradle 8.2, dan Java 17.
