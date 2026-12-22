@@ -28,7 +28,8 @@ class CameraController(private val context: Context, lens: Int = 0) {
     init { require(ids.isNotEmpty()) { "Perangkat tidak memiliki kamera yang dapat digunakan" } }
     val lenses = ids.size
     private val id = ids[Math.floorMod(lens, ids.size)]
-    var wb = CaptureRequest.CONTROL_AWB_MODE_AUTO
+    var kelvin = 5500
+    private var transform: android.hardware.camera2.params.ColorSpaceTransform? = null
     var align = true
     val force = true
     private var stars = listOf<Pair<Int, Int>>()
