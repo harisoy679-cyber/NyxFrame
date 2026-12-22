@@ -21,6 +21,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -66,7 +69,8 @@ private fun CameraScreen() {
     var grid by remember { mutableStateOf(true) }
     var texture by remember { mutableStateOf<TextureView?>(null) }
     var histogram by remember { mutableStateOf(IntArray(32)) }
-    var force by remember { mutableStateOf(false) }
+    var timer by remember { mutableIntStateOf(2) }
+    var menu by remember { mutableStateOf("") }
     var red by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -103,8 +107,16 @@ private fun CameraScreen() {
     }
 
     Column(Modifier.fillMaxSize().background(Color.Black).systemBarsPadding(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-            chip("FORMAT", if (camera?.raw == false) "JPEG" else "RAW", true) {}
+        // Bar atas: tiga tombol sama lebar; pengaturan lain ada di dalam MENU.
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+            chip("MENU", if (menu == "MENU") "▲" else "▼", menu == "MENU") { menu = if (menu == "MENU") "" else "MENU" }
+            chip("TIMER", if (timer == 0) "OFF" else "${timer}s", menu == "TIMER" || timer > 0) { menu = if (menu == "TIMER") "" else "TIMER" }
+            chip("FORMAT", if (camera?.raw == false) "JPEG" else "RAW", false) {}
+        }
+        if (menu == "TIMER") Row(Modifier.fillMaxWidth().background(panel, RoundedCornerShape(16.dp)), horizontalArrangement = Arrangement.SpaceEvenly) {
+            for (seconds in listOf(0, 2, 5, 10)) chip("TIMER", if (seconds == 0) "OFF" else "${seconds}s", timer == seconds) { timer = seconds; menu = "" }
+        }
+        if (menu == "MENU") Row(Modifier.fillMaxWidth().background(panel, RoundedCornerShape(16.dp)).horizontalScroll(rememberScrollState())) {
             chip("BINTANG", if (align && camera?.raw == true) "KUNCI" else "OFF", align) { align = !align }
             chip("GRID", if (grid) "ON" else "OFF", grid) { grid = !grid }
             if ((camera?.lenses ?: 1) > 1) chip("LENSA", "${lens + 1}", false) {
@@ -117,7 +129,6 @@ private fun CameraScreen() {
                     }
                 }
             }
-            chip("PAKSA", if (force) "ON" else "OFF", force) { force = !force }
             chip("STACK", if (brighten) "TERANG" else "BERSIH", false) { brighten = !brighten }
             chip("MODE", if (red) "MALAM" else "NORMAL", red) { red = !red }
         }
@@ -165,11 +176,14 @@ private fun CameraScreen() {
         Column(Modifier.fillMaxWidth().background(panel, RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).padding(horizontal = 12.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(status, color = accent, fontSize = 12.sp, letterSpacing = 1.sp)
             camera?.let { c ->
-                if (tab == "SPEED" && c.manual) Slider(speed.toFloat(), { speed = it.roundToInt() }, valueRange = 0f..speeds.lastIndex.toFloat(), enabled = !busy, colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent))
-                if (tab == "ISO" && c.manual) Slider(iso, { iso = it }, valueRange = c.minIso.toFloat()..c.maxIso.toFloat(), enabled = !busy, colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent))
-                if (tab == "FOCUS" && c.minFocus > 0f) Slider(focus, { focus = it }, valueRange = 0f..c.minFocus, enabled = !busy, colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent))
+                val isos = (listOf(50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000, 12800)
+                    .filter { it in c.minIso..c.maxIso } + c.minIso + c.maxIso).distinct().sorted()
+                if (tab == "SPEED" && c.manual) Ruler(speeds.map(::label), speed, !busy, accent, text) { speed = it }
+                if (tab == "ISO" && c.manual) Ruler(isos.map { "$it" }, isos.indices.minBy { kotlin.math.abs(isos[it] - iso) }, !busy, accent, text) { iso = isos[it].toFloat() }
+                if (tab == "WB") Ruler(whites.map { it.second }, wb, !busy, accent, text) { wb = it }
+                if (tab == "FOCUS" && c.minFocus > 0f) Ruler(List(41) { if (it == 0) "∞" else "%.2f".format(c.minFocus * it / 40) }, (focus / c.minFocus * 40).roundToInt(), !busy, accent, text) { focus = c.minFocus * it / 40 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    chip("WB", whites[wb].second, false) { wb = (wb + 1) % whites.size }
+                    chip("WB", whites[wb].second, tab == "WB") { tab = "WB" }
                     chip("SPEED", if (c.manual) label(speeds[speed]) else "AUTO", tab == "SPEED") { tab = "SPEED" }
                     chip("ISO", if (c.manual) "${iso.toInt()}" else "AUTO", tab == "ISO") { tab = "ISO" }
                     chip("FOCUS", if (c.minFocus == 0f) "TETAP" else if (focus == 0f) "∞" else "%.1f".format(focus), tab == "FOCUS") { tab = "FOCUS" }
@@ -181,9 +195,8 @@ private fun CameraScreen() {
                     .clickable(enabled = !busy && status != "Menyiapkan…") {
                         busy = true
                         c.align = align
-                        c.force = force
                         scope.launch {
-                            for (i in 3 downTo 1) { status = "Timer $i"; delay(1000) }
+                            for (i in timer downTo 1) { status = "Timer $i"; delay(1000) }
                             status = withContext(Dispatchers.IO) {
                                 c.capture(speeds[speed], iso.toInt(), focus, brighten) { n, total ->
                                     Handler(Looper.getMainLooper()).post {
@@ -195,6 +208,40 @@ private fun CameraScreen() {
                         }
                     })
             }
+        }
+    }
+}
+
+@Composable
+private fun Ruler(labels: List<String>, index: Int, enabled: Boolean, accent: Color, text: Color, onIndex: (Int) -> Unit) {
+    val current by rememberUpdatedState(index)
+    val change by rememberUpdatedState(onIndex)
+    var drag by remember { mutableFloatStateOf(0f) }
+    val step = with(androidx.compose.ui.platform.LocalDensity.current) { 14.dp.toPx() }
+    val state = rememberDraggableState { delta ->
+        drag -= delta
+        val moved = (drag / step).toInt()
+        if (moved != 0) {
+            drag -= moved * step
+            change((current + moved).coerceIn(0, labels.lastIndex))
+        }
+    }
+    Column(Modifier.fillMaxWidth().draggable(state, Orientation.Horizontal, enabled), horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            Text(labels.getOrElse(index - 5) { "" }, color = text.copy(alpha = 0.6f), fontSize = 13.sp)
+            Text(labels[index], color = accent, fontSize = 17.sp)
+            Text(labels.getOrElse(index + 5) { "" }, color = text.copy(alpha = 0.6f), fontSize = 13.sp)
+        }
+        Canvas(Modifier.fillMaxWidth().height(40.dp)) {
+            val middle = size.width / 2
+            for (i in labels.indices) {
+                val x = middle + (i - index) * step
+                if (i != index && x in 0f..size.width) {
+                    val fade = 1f - 0.8f * kotlin.math.abs(x - middle) / middle
+                    drawLine(text.copy(alpha = fade), Offset(x, size.height * 0.25f), Offset(x, size.height * 0.8f), 2.dp.toPx())
+                }
+            }
+            drawLine(accent, Offset(middle, 0f), Offset(middle, size.height), 3.dp.toPx())
         }
     }
 }
