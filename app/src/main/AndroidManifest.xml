@@ -6,6 +6,7 @@
         android:allowBackup="true"
         android:largeHeap="true"
         android:label="NyxFrame"
+        android:icon="@drawable/ic_logo"
         android:theme="@style/Theme.NyxFrame">
         <activity
             android:name=".MainActivity"
