@@ -101,7 +101,7 @@ if "$cygwin" || "$msys" ; then
         if
             case $arg in
               -*) false ;;
-              /?*) t=${arg#/}; t=/$${t%%/*}; [ -e "$t" ] ;;
+              /?*) t=${arg#/}; t=/${t%%/*}; [ -e "$t" ] ;;
               *) false ;;
             esac
         then
