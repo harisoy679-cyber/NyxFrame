@@ -50,6 +50,7 @@ private fun NyxCameraScreen() {
     var focus by remember { mutableFloatStateOf(0f) }
     var permission by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
     var texture by remember { mutableStateOf<TextureView?>(null) }
+    var surfaceReady by remember { mutableStateOf(false) }
     var ready by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("Menyiapkan kamera…") }
@@ -60,9 +61,9 @@ private fun NyxCameraScreen() {
 
     DisposableEffect(Unit) { onDispose { controller.close() } }
     LaunchedEffect(Unit) { if (!permission) permissionLauncher.launch(Manifest.permission.CAMERA) }
-    LaunchedEffect(permission, texture) {
+    LaunchedEffect(permission, texture, surfaceReady) {
         val view = texture
-        if (permission && view != null && view.isAvailable) {
+        if (permission && surfaceReady && view != null && view.isAvailable) {
             controller.open(view.surfaceTexture!!) { opened ->
                 ready = opened
                 message = if (opened) "Kamera siap" else "Kamera tidak dapat dibuka"
@@ -83,9 +84,9 @@ private fun NyxCameraScreen() {
                     TextureView(ctx).also { view ->
                         texture = view
                         view.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            override fun onSurfaceTextureAvailable(surface: android.graphics.SurfaceTexture, width: Int, height: Int) { texture = view }
+                            override fun onSurfaceTextureAvailable(surface: android.graphics.SurfaceTexture, width: Int, height: Int) { texture = view; surfaceReady = true }
                             override fun onSurfaceTextureSizeChanged(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {}
-                            override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture): Boolean { controller.close(); ready = false; return true }
+                            override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture): Boolean { surfaceReady = false; controller.close(); ready = false; return true }
                             override fun onSurfaceTextureUpdated(surface: android.graphics.SurfaceTexture) {}
                         }
                     }
