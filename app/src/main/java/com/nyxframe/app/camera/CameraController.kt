@@ -100,8 +100,6 @@ class CameraController(private val context: Context, lens: Int = 0) {
 
     private fun CaptureRequest.Builder.apply(exposureNs: Long, iso: Int, focus: Float, clamp: Boolean = true) {
         whiteBalance()
-        val modes = chars.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)
-        if (modes?.contains(wb) == true) set(CaptureRequest.CONTROL_AWB_MODE, wb)
         if (minFocus > 0f) {
             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
