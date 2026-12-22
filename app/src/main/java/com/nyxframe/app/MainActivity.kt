@@ -107,6 +107,7 @@ private fun CameraScreen() {
     }
 
     Column(Modifier.fillMaxSize().background(Color.Black).systemBarsPadding(), horizontalAlignment = Alignment.CenterHorizontally) {
+        // Bar atas: tiga tombol sama lebar; pengaturan lain ada di dalam MENU.
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
             chip("MENU", if (menu == "MENU") "▲" else "▼", menu == "MENU") { menu = if (menu == "MENU") "" else "MENU" }
             chip("TIMER", if (timer == 0) "OFF" else "${timer}s", menu == "TIMER" || timer > 0) { menu = if (menu == "TIMER") "" else "TIMER" }
@@ -200,6 +201,7 @@ private fun CameraScreen() {
                         c.align = align
                         scope.launch {
                             for (i in timer downTo 1) { status = "Timer $i"; delay(1000) }
+                            // Satu putaran cincin selama durasi shutter; diam penuh bila masih memproses.
                             val spin = launch {
                                 ring.snapTo(0f)
                                 ring.animateTo(1f, androidx.compose.animation.core.tween((speeds[speed] * 1000).toInt(), easing = androidx.compose.animation.core.LinearEasing))
