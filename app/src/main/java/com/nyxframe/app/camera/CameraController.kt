@@ -159,10 +159,10 @@ class CameraController(private val context: Context) {
                         buffer.get(bytes)
                         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                        val maxDimension = 1600
+                        val maxDimension = 1280
                         var sampleSize = 1
-                        while (bounds.outWidth / sampleSize > maxDimension * 2 ||
-                            bounds.outHeight / sampleSize > maxDimension * 2) {
+                        while (bounds.outWidth / sampleSize > maxDimension ||
+                            bounds.outHeight / sampleSize > maxDimension) {
                             sampleSize *= 2
                         }
                         val bitmap = BitmapFactory.decodeByteArray(
