@@ -3,6 +3,8 @@ package com.nyxframe.app
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -17,6 +19,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
@@ -27,6 +30,8 @@ import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -70,6 +75,7 @@ private fun CameraScreen() {
     var align by remember { mutableStateOf(true) }
     var grid by remember { mutableStateOf(true) }
     var texture by remember { mutableStateOf<TextureView?>(null) }
+    var lastPhoto by remember { mutableStateOf<Bitmap?>(null) }
     var histogram by remember { mutableStateOf(IntArray(32)) }
     var timer by remember { mutableIntStateOf(2) }
     var menu by remember { mutableStateOf("") }
@@ -79,6 +85,14 @@ private fun CameraScreen() {
     val accent = if (red) Color(0xFFFF3B30) else Color(0xFFFFC627)
     val text = if (red) Color(0xFFB0261E) else Color(0xFFEDEAE3)
     val panel = Color(0xFF12141B)
+
+    // Pulihkan thumbnail foto terakhir meskipun aplikasi sempat ditutup.
+    LaunchedEffect(Unit) {
+        val restored = withContext(Dispatchers.IO) {
+            BitmapFactory.decodeFile(java.io.File(context.filesDir, "last_photo_preview.jpg").absolutePath)
+        }
+        if (restored != null) lastPhoto = restored
+    }
 
     LaunchedEffect(texture) {
         while (true) {
@@ -211,6 +225,31 @@ private fun CameraScreen() {
                         drawRect(accent, Offset(i * bar, size.height - height), Size(bar, height))
                     }
                 }
+                // Pratinjau foto terakhir di kanan bawah area kamera.
+                lastPhoto?.let { photo ->
+                    Box(
+                        Modifier.align(Alignment.BottomEnd).padding(12.dp)
+                            .size(width = 76.dp, height = 96.dp)
+                            .border(2.dp, accent, RoundedCornerShape(10.dp))
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xCC12141B))
+                    ) {
+                        Image(
+                            bitmap = photo.asImageBitmap(),
+                            contentDescription = "Pratinjau foto terakhir",
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop
+                        )
+                        Text(
+                            "TERAKHIR",
+                            color = Color.White,
+                            fontSize = 8.sp,
+                            modifier = Modifier.align(Alignment.BottomCenter)
+                                .fillMaxWidth().background(Color(0xAA000000)).padding(vertical = 2.dp),
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                        )
+                    }
+                }
             }
         }
         Column(Modifier.fillMaxWidth().background(panel, RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).padding(horizontal = 12.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -255,6 +294,17 @@ private fun CameraScreen() {
                             }
                             spin.cancel()
                             ring.snapTo(0f)
+                            // Simpan thumbnail internal agar tetap tampil setelah aplikasi dibuka kembali.
+                            c.thumbnail?.let { source ->
+                                val preview = source.copy(Bitmap.Config.ARGB_8888, false)
+                                withContext(Dispatchers.IO) {
+                                    java.io.File(context.filesDir, "last_photo_preview.jpg").outputStream().use { out ->
+                                        preview.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                                    }
+                                }
+                                lastPhoto?.takeIf { it !== preview }?.recycle()
+                                lastPhoto = preview
+                            }
                             busy = false
                         }
                     })
