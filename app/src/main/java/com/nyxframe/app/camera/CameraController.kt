@@ -29,6 +29,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
     val lenses = ids.size
     private val id = ids[Math.floorMod(lens, ids.size)]
     var kelvin = 5500
+    var thumbnail: Bitmap? = null
     private var transform: android.hardware.camera2.params.ColorSpaceTransform? = null
     var align = true
     val force = true
@@ -308,9 +309,12 @@ class CameraController(private val context: Context, lens: Int = 0) {
             270 -> ExifInterface.ORIENTATION_ROTATE_270
             else -> ExifInterface.ORIENTATION_NORMAL
         }
-        return save("dng", "image/x-adobe-dng") { stream ->
+        val small = makeRawThumbnail(w, h, out, black, white)
+        val saved = save("dng", "image/x-adobe-dng") { stream ->
             DngCreator(chars, result).use { it.setOrientation(rotation); it.writeByteBuffer(stream, Size(w, h), out, 0) }
         }
+        thumbnail = rotateThumbnail(small)
+        return saved
     }
 
     private fun saveJpeg(sum: IntArray, w: Int, h: Int, n: Int, brighten: Boolean): String {
@@ -324,7 +328,41 @@ class CameraController(private val context: Context, lens: Int = 0) {
             }
             bitmap.setPixels(row, 0, w, 0, y, w, 1)
         }
-        return save("jpg", "image/jpeg") { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+        val saved = save("jpg", "image/jpeg") { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+        val scaled = Bitmap.createScaledBitmap(bitmap, 640, (640.0 * h / w).toInt().coerceAtLeast(1), true)
+        thumbnail = rotateThumbnail(scaled)
+        bitmap.recycle()
+        return saved
+    }
+
+
+    private fun makeRawThumbnail(w: Int, h: Int, data: ByteBuffer, black: android.hardware.camera2.params.BlackLevelPattern, white: Int): Bitmap {
+        val step = maxOf(2, (w / 640 / 2) * 2)
+        val outW = (w / step).coerceAtLeast(1)
+        val outH = (h / step).coerceAtLeast(1)
+        val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        fun sample(x: Int, y: Int): Int {
+            val rawValue = data.getShort((y * w + x) * 2).toInt() and 0xffff
+            val blackLevel = black.getOffsetForIndex(x and 1, y and 1)
+            val range = (white - blackLevel).coerceAtLeast(1)
+            val linear = ((rawValue - blackLevel).toDouble() / range).coerceIn(0.0, 1.0)
+            return (Math.pow(linear, 1.0 / 2.2) * 255.0).toInt()
+        }
+        for (j in 0 until outH) for (i in 0 until outW) {
+            val x = (i * step).coerceAtMost(w - 2)
+            val y = (j * step).coerceAtMost(h - 2)
+            bitmap.setPixel(i, j, Color.rgb(sample(x, y), (sample(x + 1, y) + sample(x, y + 1)) / 2, sample(x + 1, y + 1)))
+        }
+        return bitmap
+    }
+
+    private fun rotateThumbnail(bitmap: Bitmap): Bitmap {
+        val degrees = (chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0).toFloat()
+        if (degrees == 0f) return bitmap
+        val matrix = Matrix().apply { postRotate(degrees) }
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true).also {
+            if (it !== bitmap) bitmap.recycle()
+        }
     }
 
     private fun save(ext: String, mime: String, write: (OutputStream) -> Unit): String {
