@@ -55,7 +55,7 @@ private fun label(s: Double) = if (s < 1) "1/${(1 / s).roundToInt()}" else "${s.
 @Composable
 private fun CameraScreen() {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val lifecycleOwner = context as androidx.lifecycle.LifecycleOwner
     var generation by remember { mutableIntStateOf(0) }
     var camera by remember { mutableStateOf<CameraController?>(null) }
     var status by remember { mutableStateOf("Menyiapkan…") }
