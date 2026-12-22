@@ -3,345 +3,311 @@ package com.nyxframe.app.camera
 import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Color
-import android.graphics.ImageFormat
-import android.graphics.SurfaceTexture
+import android.graphics.*
 import android.hardware.camera2.*
-import android.media.ImageReader
-import android.os.Build
-import android.os.Environment
-import android.os.Handler
-import android.os.HandlerThread
+import android.media.*
+import android.os.*
 import android.provider.MediaStore
+import androidx.exifinterface.media.ExifInterface
 import android.util.Size
 import android.view.Surface
 import java.io.File
-import java.util.concurrent.CountDownLatch
+import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.ceil
 
-class CameraController(private val context: Context) {
+@SuppressLint("MissingPermission")
+class CameraController(private val context: Context, lens: Int = 0) {
     private val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-    private val cameraId: String = manager.cameraIdList.firstOrNull { id ->
-        manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-    } ?: manager.cameraIdList.first()
-    private val characteristics = manager.getCameraCharacteristics(cameraId)
-    private val manualSensor = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in
-        (characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf())
-    private val thread = HandlerThread("NyxFrameCamera").apply { start() }
+    private val ids = manager.cameraIdList.filter {
+        manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+    }.ifEmpty { manager.cameraIdList.toList() }
+    init { require(ids.isNotEmpty()) { "Perangkat tidak memiliki kamera yang dapat digunakan" } }
+    val lenses = ids.size
+    private val id = ids[Math.floorMod(lens, ids.size)]
+    var wb = CaptureRequest.CONTROL_AWB_MODE_AUTO
+    var align = true
+    var force = false
+    private var stars = listOf<Pair<Int, Int>>()
+    private var dx = 0
+    private var dy = 0
+    private val chars = manager.getCameraCharacteristics(id)
+    private val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+    private val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
+
+    val manual = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps
+    private val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+    private val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+    val maxExposure = (expRange?.upper ?: 100_000_000L) / 1e9
+    val minIso = isoRange?.lower ?: 100
+    val maxIso = isoRange?.upper ?: 800
+    val minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+    val raw = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps &&
+        (map.getOutputSizes(ImageFormat.RAW_SENSOR)?.isNotEmpty() == true)
+
+    private val thread = HandlerThread("cam").apply { start() }
     private val handler = Handler(thread.looper)
+    private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var reader: ImageReader? = null
+    private var preview: Surface? = null
+    private val images = LinkedBlockingQueue<Image>()
 
-    @Volatile private var device: CameraDevice? = null
-    @Volatile private var session: CameraCaptureSession? = null
-    @Volatile private var reader: ImageReader? = null
-    @Volatile private var previewSurface: Surface? = null
-    @Volatile private var closed = false
+    fun frames(seconds: Double) = if (manual) ceil(seconds / maxExposure - 1e-6).toInt().coerceIn(1, 450) else 16
 
-    fun maxExposureSeconds(): Double {
-        val range = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-        return (range?.upper ?: 2_000_000_000L) / 1_000_000_000.0
+    fun open(texture: SurfaceTexture, onState: (String) -> Unit) {
+        val format = if (raw) ImageFormat.RAW_SENSOR else ImageFormat.JPEG
+        val sizes = map.getOutputSizes(format) ?: emptyArray()
+        val size = sizes.maxByOrNull { it.width.toLong() * it.height }
+            ?: throw IllegalStateException("Ukuran output kamera tidak tersedia untuk format $format")
+        val view = map.getOutputSizes(SurfaceTexture::class.java)
+            .filter { it.width <= 1920 && it.width * 3 == it.height * 4 }
+            .maxByOrNull { it.width } ?: Size(640, 480)
+        texture.setDefaultBufferSize(view.width, view.height)
+        preview = Surface(texture)
+        reader = ImageReader.newInstance(size.width, size.height, format, 2).apply {
+            setOnImageAvailableListener({ r -> r.acquireNextImage()?.let { images.put(it) } }, handler)
+        }
+        manager.openCamera(id, object : CameraDevice.StateCallback() {
+            override fun onOpened(camera: CameraDevice) {
+                device = camera
+                @Suppress("DEPRECATION")
+                camera.createCaptureSession(listOf(preview!!, reader!!.surface), object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(s: CameraCaptureSession) {
+                        session = s
+                        Handler(Looper.getMainLooper()).post { onState("Siap") }
+                    }
+                    override fun onConfigureFailed(s: CameraCaptureSession) {
+                        Handler(Looper.getMainLooper()).post { onState("Konfigurasi kamera gagal") }
+                    }
+                }, handler)
+            }
+            override fun onDisconnected(camera: CameraDevice) {
+                camera.close()
+                Handler(Looper.getMainLooper()).post { onState("Kamera terputus") }
+            }
+            override fun onError(camera: CameraDevice, error: Int) {
+                camera.close()
+                Handler(Looper.getMainLooper()).post { onState("Kamera error $error") }
+            }
+        }, handler)
     }
 
-    fun minIso(): Int = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: 100
-    fun maxIso(): Int = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.upper ?: 800
-    fun minimumFocusDistance(): Float = characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-    fun supportsManualSensor(): Boolean = manualSensor
-
-    @SuppressLint("MissingPermission")
-    fun open(texture: SurfaceTexture, onReady: (Boolean) -> Unit) {
-        if (closed) return onReady(false)
-        try {
-            manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
-                override fun onOpened(camera: CameraDevice) {
-                    if (closed) {
-                        camera.close()
-                        onReady(false)
-                    } else {
-                        device = camera
-                        onReady(true)
-                    }
-                }
-                override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                    if (device === camera) device = null
-                    onReady(false)
-                }
-                override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
-                    if (device === camera) device = null
-                    onReady(false)
-                }
-            }, handler)
-        } catch (_: Exception) {
-            onReady(false)
+    private fun CaptureRequest.Builder.apply(exposureNs: Long, iso: Int, focus: Float, clamp: Boolean = true) {
+        val modes = chars.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)
+        if (modes?.contains(wb) == true) set(CaptureRequest.CONTROL_AWB_MODE, wb)
+        if (minFocus > 0f) {
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
+        }
+        if (manual) {
+            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            val e = if (clamp) exposureNs.coerceIn(expRange!!.lower, expRange.upper) else exposureNs
+            set(CaptureRequest.SENSOR_EXPOSURE_TIME, e)
+            set(CaptureRequest.SENSOR_FRAME_DURATION, e)
+            set(CaptureRequest.SENSOR_SENSITIVITY, iso.coerceIn(minIso, maxIso))
         }
     }
 
-    fun startPreview(texture: SurfaceTexture, onReady: (Boolean) -> Unit) {
-        val camera = device ?: return onReady(false)
-        if (closed) return onReady(false)
+    fun updatePreview(seconds: Double, iso: Int, focus: Float) {
         try {
-            val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
-            if (jpegSizes.isEmpty()) return onReady(false)
-            val jpegSize = jpegSizes.firstOrNull { it.width == 1280 && it.height == 720 }
-                ?: jpegSizes.minByOrNull { kotlin.math.abs(it.width * it.height - 1280 * 720) }!!
-            val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
-            val previewSize = previewSizes.filter { it.width <= 1920 && it.width * 3 == it.height * 4 }
-                .maxByOrNull { it.width } ?: Size(640, 480)
-
-            texture.setDefaultBufferSize(previewSize.width, previewSize.height)
-            val surface = Surface(texture)
-            val imageReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 3)
-            reader?.close()
-            reader = imageReader
-            previewSurface?.release()
-            previewSurface = surface
-
-            val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(surface)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-            }
-            camera.createCaptureSession(listOf(surface, imageReader.surface), object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(configured: CameraCaptureSession) {
-                    if (closed) {
-                        configured.close()
-                        return onReady(false)
-                    }
-                    try {
-                        session?.close()
-                        session = configured
-                        configured.setRepeatingRequest(request.build(), null, handler)
-                        onReady(true)
-                    } catch (_: Exception) {
-                        onReady(false)
-                    }
-                }
-                override fun onConfigureFailed(failed: CameraCaptureSession) = onReady(false)
-            }, handler)
-        } catch (_: Exception) {
-            onReady(false)
-        }
+            val b = device?.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW) ?: return
+            b.addTarget(preview!!)
+            b.apply((minOf(seconds, 0.1) * 1e9).toLong(), iso, focus)
+            session?.setRepeatingRequest(b.build(), null, handler)
+        } catch (_: Exception) {}
     }
 
-    /**
-     * Captures a short burst, averages the received JPEG frames, and saves one result.
-     * This is a basic mean stack; it does not perform star alignment or sigma clipping.
-     */
-    fun captureBurst(
-        exposureNs: Long,
-        iso: Int,
-        focusDiopters: Float,
-        frames: Int,
-        onProgress: (Int) -> Unit
-    ): String {
-        val camera = device ?: return "Kamera belum siap"
-        val activeSession = session ?: return "Sesi kamera belum siap"
-        val imageReader = reader ?: return "ImageReader belum siap"
-        if (frames !in 1..15 || exposureNs < 1L || iso < 1) return "Pengaturan capture tidak valid"
-
-        val imageLatch = CountDownLatch(frames)
-        val captureLatch = CountDownLatch(frames)
-        val received = AtomicInteger(0)
-        var accumulator: LongArray? = null
-        var outputWidth = 0
-        var outputHeight = 0
-
+    fun capture(seconds: Double, iso: Int, focus: Float, brighten: Boolean, onProgress: (Int, Int) -> Unit): String {
+        val s = session ?: return "Kamera belum siap"
+        var total = frames(seconds)
+        stars = emptyList()
+        dx = 0
+        dy = 0
+        var sum: IntArray? = null
+        var w = 0
+        var h = 0
+        var last: TotalCaptureResult? = null
         try {
-            imageReader.setOnImageAvailableListener({ source ->
-                while (true) {
-                    val image = try { source.acquireNextImage() } catch (_: Exception) { null } ?: break
-                    try {
-                        val buffer = image.planes[0].buffer
-                        val bytes = ByteArray(buffer.remaining())
-                        buffer.get(bytes)
-                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                        val maxDimension = 1280
-                        var sampleSize = 1
-                        while (bounds.outWidth / sampleSize > maxDimension ||
-                            bounds.outHeight / sampleSize > maxDimension) {
-                            sampleSize *= 2
-                        }
-                        val bitmap = BitmapFactory.decodeByteArray(
-                            bytes, 0, bytes.size,
-                            BitmapFactory.Options().apply { inSampleSize = sampleSize }
-                        )
-                        if (bitmap != null) {
-                            if (accumulator == null) {
-                                outputWidth = bitmap.width
-                                outputHeight = bitmap.height
-                                accumulator = LongArray(outputWidth * outputHeight * 3)
-                            }
-                            if (bitmap.width == outputWidth && bitmap.height == outputHeight) {
-                                val pixels = IntArray(outputWidth)
-                                val sums = accumulator!!
-                                for (y in 0 until outputHeight) {
-                                    bitmap.getPixels(pixels, 0, outputWidth, 0, y, outputWidth, 1)
-                                    for (x in 0 until outputWidth) {
-                                        val pixel = pixels[x]
-                                        val index = (y * outputWidth + x) * 3
-                                        sums[index] += Color.red(pixel).toLong()
-                                        sums[index + 1] += Color.green(pixel).toLong()
-                                        sums[index + 2] += Color.blue(pixel).toLong()
-                                    }
-                                }
-                                val count = received.incrementAndGet()
-                                onProgress(count)
-                            }
-                            bitmap.recycle()
-                        }
-                    } catch (_: Exception) {
-                        // A damaged frame is skipped; other frames can still be saved.
-                    } finally {
-                        image.close()
-                        imageLatch.countDown()
-                    }
-                }
-            }, handler)
-
-            while (true) {
-                val stale = try { imageReader.acquireNextImage() } catch (_: Exception) { null } ?: break
-                stale.close()
-            }
-
-            val exposureRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-            val sensitivityRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-            val minFocus = minimumFocusDistance()
-            val safeExposure = exposureRange?.let { exposureNs.coerceIn(it.lower, it.upper) } ?: exposureNs
-            val safeIso = sensitivityRange?.let { iso.coerceIn(it.lower, it.upper) } ?: iso
-            val safeFocus = focusDiopters.coerceIn(0f, minFocus)
-
-            val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(imageReader.surface)
-                if (manualSensor) {
-                    set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_OFF)
-                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, safeExposure)
-                    set(CaptureRequest.SENSOR_SENSITIVITY, safeIso)
-                } else {
-                    set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-                }
-                if (minFocus > 0f) {
-                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                    set(CaptureRequest.LENS_FOCUS_DISTANCE, safeFocus)
-                } else {
-                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                }
+            s.stopRepeating()
+            while (true) (images.poll() ?: break).close()
+            val request = device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(reader!!.surface)
+                apply((seconds / total * 1e9).toLong(), iso, focus)
             }.build()
-
-            activeSession.captureBurst(List(frames) { request }, object : CameraCaptureSession.CaptureCallback() {
-                override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
-                    captureLatch.countDown()
-                }
-                override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
-                    captureLatch.countDown()
-                }
-            }, handler)
-
-            val timeoutSeconds = ((safeExposure / 1_000_000_000.0) * frames + 30.0).toLong().coerceAtLeast(30L)
-            captureLatch.await(timeoutSeconds, TimeUnit.SECONDS)
-            imageLatch.await(15, TimeUnit.SECONDS)
-        } catch (e: Exception) {
-            return "Capture gagal: ${e.message ?: "kesalahan kamera"}"
-        } finally {
-            try { imageReader.setOnImageAvailableListener(null, null) } catch (_: Exception) {}
-            restorePreview(camera, activeSession)
-        }
-
-        val sums = accumulator ?: return "Gagal: tidak ada frame JPEG yang dapat dibaca"
-        val count = received.get()
-        if (count == 0 || outputWidth <= 0 || outputHeight <= 0) return "Gagal: frame kosong"
-        return try {
-            saveMeanStack(sums, outputWidth, outputHeight, count)
-        } catch (e: Exception) {
-            "Gagal menyimpan hasil: ${e.message ?: "penyimpanan tidak tersedia"}"
-        }
-    }
-
-    private fun restorePreview(camera: CameraDevice, activeSession: CameraCaptureSession) {
-        if (closed) return
-        try {
-            val surface = previewSurface ?: return
-            val previewRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(surface)
-                set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-                set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-            }.build()
-            activeSession.setRepeatingRequest(previewRequest, null, handler)
-        } catch (_: Exception) {
-            // The session may have been closed by Android while the activity was backgrounded.
-        }
-    }
-
-    private fun saveMeanStack(sums: LongArray, width: Int, height: Int, count: Int): String {
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val row = IntArray(width)
-        for (y in 0 until height) {
-            for (x in 0 until width) {
-                val i = (y * width + x) * 3
-                row[x] = Color.rgb(
-                    (sums[i] / count).toInt().coerceIn(0, 255),
-                    (sums[i + 1] / count).toInt().coerceIn(0, 255),
-                    (sums[i + 2] / count).toInt().coerceIn(0, 255)
-                )
+            fun shot(req: CaptureRequest, wait: Long): Pair<Image, TotalCaptureResult>? {
+                val results = LinkedBlockingQueue<TotalCaptureResult>()
+                s.capture(req, object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(cs: CameraCaptureSession, r: CaptureRequest, t: TotalCaptureResult) { results.put(t) }
+                }, handler)
+                val image = images.poll(wait, TimeUnit.SECONDS) ?: return null
+                val result = results.poll(10, TimeUnit.SECONDS) ?: run { image.close(); return null }
+                return image to result
             }
-            bitmap.setPixels(row, 0, width, 0, y, width, 1)
-        }
 
-        val name = "NyxFrame_${System.currentTimeMillis()}.jpg"
-        try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, name)
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/NyxFrame")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }
-                val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: throw IllegalStateException("MediaStore menolak penyimpanan")
+            var direct: Pair<Image, TotalCaptureResult>? = null
+            if (force && manual && total > 1) {
+                val ns = (seconds * 1e9).toLong()
                 try {
-                    context.contentResolver.openOutputStream(uri)?.use { stream ->
-                        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 95, stream)) {
-                            throw IllegalStateException("JPEG gagal ditulis")
-                        }
-                    } ?: throw IllegalStateException("Output stream tidak tersedia")
-                    val ready = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-                    context.contentResolver.update(uri, ready, null, null)
-                } catch (e: Exception) {
-                    context.contentResolver.delete(uri, null, null)
-                    throw e
-                }
-            } else {
-                val directory = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
-                    ?: throw IllegalStateException("Folder Pictures tidak tersedia")
-                if (!directory.exists()) directory.mkdirs()
-                File(directory, name).outputStream().use { stream ->
-                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 95, stream)) {
-                        throw IllegalStateException("JPEG gagal ditulis")
-                    }
+                    val long = device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(reader!!.surface)
+                        apply(ns, iso, focus, false)
+                    }.build()
+                    direct = shot(long, (seconds * 3 + 10).toLong())
+                } catch (_: Exception) {}
+                if (direct != null) total = 1
+                else {
+                    s.abortCaptures()
+                    Thread.sleep(500)
+                    while (true) (images.poll() ?: break).close()
                 }
             }
-        } finally {
-            bitmap.recycle()
+            for (n in 1..total) {
+                val (image, result) = direct ?: shot(request, (maxExposure * 2 + 10).toLong()) ?: return "Gagal: frame $n tidak diterima"
+                image.use {
+                    w = it.width
+                    h = it.height
+                    val plane = it.planes[0]
+                    if (raw) {
+                        val acc = sum ?: IntArray(w * h).also { a -> sum = a }
+                        val data = plane.buffer.duplicate().order(ByteOrder.nativeOrder())
+                        val base = data.position()
+                        val rowStride = plane.rowStride
+                        val pixelStride = plane.pixelStride
+                        fun px(x: Int, y: Int): Int {
+                            val offset = base + y * rowStride + x * pixelStride
+                            require(offset >= base && offset + 1 < data.limit()) { "Buffer RAW tidak lengkap" }
+                            return data.getShort(offset).toInt() and 0xffff
+                        }
+                        if (align) { if (n == 1) stars = findStars(w, h, ::px) else track(w, h, ::px) }
+                        for (y in 0 until h) {
+                            val sy = if (y + dy in 0 until h) y + dy else y
+                            for (x in 0 until w) acc[y * w + x] += px(if (x + dx in 0 until w) x + dx else x, sy)
+                        }
+                    } else {
+                        val bytes = ByteArray(plane.buffer.remaining()).also { b -> plane.buffer.get(b) }
+                        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        val acc = sum ?: IntArray(w * h * 3).also { a -> sum = a }
+                        val row = IntArray(w)
+                        for (y in 0 until h) {
+                            bitmap.getPixels(row, 0, w, 0, y, w, 1)
+                            for (x in 0 until w) for (c in 0..2) acc[(y * w + x) * 3 + c] += (row[x] shr (16 - c * 8)) and 255
+                        }
+                        bitmap.recycle()
+                    }
+                }
+                last = result
+                onProgress(n, total)
+            }
+            val saved = if (raw) saveDng(sum!!, w, h, total, brighten, last!!) else saveJpeg(sum!!, w, h, total, brighten)
+            val sensor = (last!!.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L) / 1e9
+            return saved + (if (total == 1) " (1 eksposur" else " (stacking $total") + ", SENSOR ${"%.2f".format(sensor)}s)"
+        } catch (e: Throwable) {
+            return "Gagal: ${e.message}"
         }
-        return "Tersimpan di Pictures/NyxFrame: $name • $count frame (mean stack)"
+    }
+
+    private fun block(x: Int, y: Int, px: (Int, Int) -> Int) =
+        minOf(minOf(px(x, y), px(x + 1, y)), minOf(px(x, y + 1), px(x + 1, y + 1)))
+
+    private fun findStars(w: Int, h: Int, px: (Int, Int) -> Int): List<Pair<Int, Int>> {
+        var mean = 0L
+        var count = 0
+        for (y in 0 until h - 1 step 16) for (x in 0 until w - 1 step 16) { mean += block(x, y, px); count++ }
+        val threshold = mean / count * 3 / 2 + 8
+        val found = ArrayList<Triple<Int, Int, Int>>()
+        for (y in 64 until h - 64 step 2) for (x in 64 until w - 64 step 2) {
+            val v = block(x, y, px)
+            if (v > threshold) found.add(Triple(x, y, v))
+        }
+        return found.sortedByDescending { it.third }.take(200).map { it.first to it.second }
+    }
+
+    private fun track(w: Int, h: Int, px: (Int, Int) -> Int) {
+        if (stars.size < 10) return
+        var best = -1L
+        var bx = dx
+        var by = dy
+        for (oy in dy - 8..dy + 8 step 2) for (ox in dx - 8..dx + 8 step 2) {
+            var score = 0L
+            for ((x, y) in stars) if (x + ox in 0 until w - 1 && y + oy in 0 until h - 1) score += block(x + ox, y + oy, px)
+            if (score > best) { best = score; bx = ox; by = oy }
+        }
+        dx = bx
+        dy = by
+    }
+
+    private fun saveDng(sum: IntArray, w: Int, h: Int, n: Int, brighten: Boolean, result: TotalCaptureResult): String {
+        val black = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)!!
+        val white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)!!
+        val out = ByteBuffer.allocateDirect(w * h * 2).order(ByteOrder.nativeOrder())
+        for (y in 0 until h) for (x in 0 until w) {
+            val i = y * w + x
+            val b = black.getOffsetForIndex(x % 2, y % 2)
+            val v = if (brighten) sum[i] - b * (n - 1) else sum[i] / n
+            out.putShort(i * 2, v.coerceIn(0, white).toShort())
+        }
+        val rotation = when (chars.get(CameraCharacteristics.SENSOR_ORIENTATION)) {
+            90 -> ExifInterface.ORIENTATION_ROTATE_90
+            180 -> ExifInterface.ORIENTATION_ROTATE_180
+            270 -> ExifInterface.ORIENTATION_ROTATE_270
+            else -> ExifInterface.ORIENTATION_NORMAL
+        }
+        return save("dng", "image/x-adobe-dng") { stream ->
+            DngCreator(chars, result).use { it.setOrientation(rotation); it.writeByteBuffer(stream, Size(w, h), out, 0) }
+        }
+    }
+
+    private fun saveJpeg(sum: IntArray, w: Int, h: Int, n: Int, brighten: Boolean): String {
+        val d = if (brighten) 1 else n
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val row = IntArray(w)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = (y * w + x) * 3
+                row[x] = Color.rgb(minOf(sum[i] / d, 255), minOf(sum[i + 1] / d, 255), minOf(sum[i + 2] / d, 255))
+            }
+            bitmap.setPixels(row, 0, w, 0, y, w, 1)
+        }
+        return save("jpg", "image/jpeg") { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+    }
+
+    private fun save(ext: String, mime: String, write: (OutputStream) -> Unit): String {
+        val name = "Nyx_${System.currentTimeMillis()}.$ext"
+        if (Build.VERSION.SDK_INT >= 29) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/NyxFrame")
+            }
+            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
+            context.contentResolver.openOutputStream(uri)!!.use(write)
+        } else {
+            val dir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+                ?: context.filesDir
+            if (!dir.exists() && !dir.mkdirs()) throw IllegalStateException("Folder penyimpanan tidak dapat dibuat")
+            File(dir, name).outputStream().use(write)
+        }
+        return "Tersimpan: $name"
     }
 
     fun close() {
-        closed = true
+        try { session?.stopRepeating() } catch (_: Exception) {}
         try { session?.close() } catch (_: Exception) {}
-        try { device?.close() } catch (_: Exception) {}
-        try { reader?.close() } catch (_: Exception) {}
-        try { previewSurface?.release() } catch (_: Exception) {}
         session = null
+        try { device?.close() } catch (_: Exception) {}
         device = null
+        while (true) {
+            val image = images.poll() ?: break
+            try { image.close() } catch (_: Exception) {}
+        }
+        try { reader?.close() } catch (_: Exception) {}
         reader = null
-        previewSurface = null
-        try { thread.quitSafely() } catch (_: Exception) {}
+        try { preview?.release() } catch (_: Exception) {}
+        preview = null
+        thread.quitSafely()
     }
 }
