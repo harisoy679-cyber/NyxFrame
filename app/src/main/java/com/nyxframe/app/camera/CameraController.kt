@@ -2,8 +2,6 @@ package com.nyxframe.app.camera
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.*
@@ -118,7 +116,6 @@ class CameraController(context: Context) {
         val imageReader = reader ?: return 0
         if (frames !in 1..15 || exposureNs < 1L || iso < 1) return 0
 
-        val bitmaps = Collections.synchronizedList(mutableListOf<Bitmap>())
         val imageLatch = CountDownLatch(frames)
         val captureLatch = CountDownLatch(frames)
         val received = AtomicInteger(0)
@@ -137,9 +134,7 @@ class CameraController(context: Context) {
                     val buffer = image.planes[0].buffer
                     val bytes = ByteArray(buffer.remaining())
                     buffer.get(bytes)
-                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    if (bitmap != null && received.get() < frames) {
-                        bitmaps.add(bitmap)
+                    if (bytes.isNotEmpty() && received.get() < frames) {
                         val count = received.incrementAndGet()
                         onProgress(count)
                     }
@@ -185,7 +180,6 @@ class CameraController(context: Context) {
         } catch (_: Exception) {
         } finally {
             imageReader.setOnImageAvailableListener(null, null)
-            synchronized(bitmaps) { bitmaps.forEach { it.recycle() } }
         }
         return received.get()
     }
