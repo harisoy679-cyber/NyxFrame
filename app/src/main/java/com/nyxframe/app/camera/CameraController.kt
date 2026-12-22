@@ -157,20 +157,19 @@ class CameraController(private val context: Context) {
                         val buffer = image.planes[0].buffer
                         val bytes = ByteArray(buffer.remaining())
                         buffer.get(bytes)
-                        var bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                        val maxDimension = 1600
+                        var sampleSize = 1
+                        while (bounds.outWidth / sampleSize > maxDimension * 2 ||
+                            bounds.outHeight / sampleSize > maxDimension * 2) {
+                            sampleSize *= 2
+                        }
+                        val bitmap = BitmapFactory.decodeByteArray(
+                            bytes, 0, bytes.size,
+                            BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                        )
                         if (bitmap != null) {
-                            val maxDimension = 1600
-                            if (bitmap.width > maxDimension || bitmap.height > maxDimension) {
-                                val scale = minOf(maxDimension.toFloat() / bitmap.width, maxDimension.toFloat() / bitmap.height)
-                                val scaled = Bitmap.createScaledBitmap(
-                                    bitmap,
-                                    (bitmap.width * scale).toInt().coerceAtLeast(1),
-                                    (bitmap.height * scale).toInt().coerceAtLeast(1),
-                                    true
-                                )
-                                if (scaled !== bitmap) bitmap.recycle()
-                                bitmap = scaled
-                            }
                             if (accumulator == null) {
                                 outputWidth = bitmap.width
                                 outputHeight = bitmap.height
