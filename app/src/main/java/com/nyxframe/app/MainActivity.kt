@@ -55,6 +55,7 @@ private fun label(s: Double) = if (s < 1) "1/${(1 / s).roundToInt()}" else "${s.
 @Composable
 private fun CameraScreen() {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     var generation by remember { mutableIntStateOf(0) }
     var camera by remember { mutableStateOf<CameraController?>(null) }
     var status by remember { mutableStateOf("Menyiapkan…") }
@@ -97,7 +98,46 @@ private fun CameraScreen() {
         camera?.kelvin = wb
         if (!busy) camera?.updatePreview(speeds[speed], iso.toInt(), focus)
     }
-    DisposableEffect(Unit) { onDispose { camera?.close() } }
+    val openCamera: (SurfaceTexture) -> Unit = { surfaceTexture ->
+        camera?.close()
+        camera = null
+        status = "Menghubungkan kamera…"
+        try {
+            val fresh = CameraController(context, lens)
+            camera = fresh
+            fresh.open(surfaceTexture) { message ->
+                Handler(Looper.getMainLooper()).post {
+                    if (camera === fresh) status = message
+                }
+            }
+        } catch (e: Exception) {
+            status = "Kamera gagal: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+    val latestOpenCamera by rememberUpdatedState(openCamera)
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE,
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                    camera?.close()
+                    camera = null
+                    status = "Kamera dijeda"
+                }
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
+                    texture?.takeIf { it.isAvailable }?.surfaceTexture?.let { latestOpenCamera(it) }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            camera?.close()
+            camera = null
+        }
+    }
 
     @Composable fun chip(title: String, value: String, active: Boolean, onClick: () -> Unit) {
         Column(Modifier.clickable(enabled = !busy, onClick = onClick).padding(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -140,15 +180,15 @@ private fun CameraScreen() {
                             texture = this
                             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                 override fun onSurfaceTextureAvailable(t: SurfaceTexture, w: Int, h: Int) {
-                                    try {
-                                        camera = CameraController(context, lens).also { c ->
-                                            c.open(t) { s -> Handler(Looper.getMainLooper()).post { status = s } }
-                                        }
-                                    } catch (e: Exception) { status = "Kamera gagal: ${e.message}" }
+                                    latestOpenCamera(t)
                                 }
                                 override fun onSurfaceTextureSizeChanged(t: SurfaceTexture, w: Int, h: Int) {}
                                 override fun onSurfaceTextureDestroyed(t: SurfaceTexture): Boolean {
-                                    camera?.close(); camera = null; status = "Menyiapkan…"; generation++
+                                    camera?.close()
+                                    camera = null
+                                    texture = null
+                                    status = "Menyiapkan…"
+                                    generation++
                                     return true
                                 }
                                 override fun onSurfaceTextureUpdated(t: SurfaceTexture) {}
