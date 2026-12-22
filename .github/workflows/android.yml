@@ -20,13 +20,11 @@ jobs:
           curl -fsSL https://services.gradle.org/distributions/gradle-8.2-bin.zip -o /tmp/gradle.zip
           unzip -q /tmp/gradle.zip -d /tmp
           echo "/tmp/gradle-8.2/bin" >> "$GITHUB_PATH"
-      - name: Build APKs
-        run: gradle --no-daemon assembleDebug assembleRelease
-      - name: Upload APKs
+      - name: Build single release APK
+        run: gradle --no-daemon assembleRelease
+      - name: Upload single APK
         uses: actions/upload-artifact@v4
         with:
-          name: NyxFrame-3.0.0-Expert-APKs
-          path: |
-            app/build/outputs/apk/debug/*.apk
-            app/build/outputs/apk/release/*.apk
+          name: NyxFrame-3.0.0-Expert
+          path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
