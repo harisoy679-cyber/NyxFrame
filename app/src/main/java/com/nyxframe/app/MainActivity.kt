@@ -61,30 +61,51 @@ private fun label(s: Double) = if (s < 1) "1/${(1 / s).roundToInt()}" else "${s.
 private fun CameraScreen() {
     val context = androidx.compose.ui.platform.LocalContext.current
     val lifecycleOwner = context as androidx.lifecycle.LifecycleOwner
+    // Preferensi kamera disimpan lokal dan dipulihkan setiap aplikasi dibuka.
+    val prefs = remember {
+        context.getSharedPreferences("nyxframe_camera_settings", android.content.Context.MODE_PRIVATE)
+    }
     var generation by remember { mutableIntStateOf(0) }
     var camera by remember { mutableStateOf<CameraController?>(null) }
     var status by remember { mutableStateOf("Menyiapkan…") }
-    var speed by remember { mutableIntStateOf(6) }
-    var iso by remember { mutableFloatStateOf(800f) }
-    var focus by remember { mutableFloatStateOf(0f) }
-    var tab by remember { mutableStateOf("SPEED") }
-    var brighten by remember { mutableStateOf(true) }
-    var lens by remember { mutableIntStateOf(0) }
-    var wb by remember { mutableIntStateOf(5500) }
+    var speed by remember { mutableIntStateOf(prefs.getInt("speed_index", 6).coerceIn(0, speeds.lastIndex)) }
+    var iso by remember { mutableFloatStateOf(prefs.getFloat("iso", 800f)) }
+    var focus by remember { mutableFloatStateOf(prefs.getFloat("focus", 0f)) }
+    var tab by remember { mutableStateOf(prefs.getString("tab", "SPEED") ?: "SPEED") }
+    var brighten by remember { mutableStateOf(prefs.getBoolean("brighten", true)) }
+    var lens by remember { mutableIntStateOf(prefs.getInt("lens", 0).coerceAtLeast(0)) }
+    var wb by remember { mutableIntStateOf(prefs.getInt("white_balance", 5500).coerceIn(2300, 10000)) }
     val ring = remember { androidx.compose.animation.core.Animatable(0f) }
-    var align by remember { mutableStateOf(true) }
-    var grid by remember { mutableStateOf(true) }
+    var align by remember { mutableStateOf(prefs.getBoolean("star_alignment", true)) }
+    var grid by remember { mutableStateOf(prefs.getBoolean("grid", true)) }
     var texture by remember { mutableStateOf<TextureView?>(null) }
     var lastPhoto by remember { mutableStateOf<Bitmap?>(null) }
     var histogram by remember { mutableStateOf(IntArray(32)) }
-    var timer by remember { mutableIntStateOf(2) }
+    var timer by remember { mutableIntStateOf(prefs.getInt("timer_seconds", 2).let { if (it in listOf(0, 2, 5, 10)) it else 2 }) }
     var menu by remember { mutableStateOf("") }
-    var red by remember { mutableStateOf(false) }
+    var red by remember { mutableStateOf(prefs.getBoolean("night_mode", false)) }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val accent = if (red) Color(0xFFFF3B30) else Color(0xFFFFC627)
     val text = if (red) Color(0xFFB0261E) else Color(0xFFEDEAE3)
     val panel = Color(0xFF12141B)
+
+    // Simpan setiap perubahan pengaturan secara otomatis.
+    LaunchedEffect(speed, iso, focus, tab, brighten, lens, wb, align, grid, timer, red) {
+        prefs.edit()
+            .putInt("speed_index", speed)
+            .putFloat("iso", iso)
+            .putFloat("focus", focus)
+            .putString("tab", tab)
+            .putBoolean("brighten", brighten)
+            .putInt("lens", lens)
+            .putInt("white_balance", wb)
+            .putBoolean("star_alignment", align)
+            .putBoolean("grid", grid)
+            .putInt("timer_seconds", timer)
+            .putBoolean("night_mode", red)
+            .apply()
+    }
 
     // Pulihkan thumbnail foto terakhir meskipun aplikasi sempat ditutup.
     LaunchedEffect(Unit) {
