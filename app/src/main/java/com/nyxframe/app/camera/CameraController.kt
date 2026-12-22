@@ -30,7 +30,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
     private val id = ids[Math.floorMod(lens, ids.size)]
     var wb = CaptureRequest.CONTROL_AWB_MODE_AUTO
     var align = true
-    var force = false
+    val force = true
     private var stars = listOf<Pair<Int, Int>>()
     private var dx = 0
     private var dy = 0
@@ -158,8 +158,12 @@ class CameraController(private val context: Context, lens: Int = 0) {
                     }.build()
                     direct = shot(long, (seconds * 3 + 10).toLong())
                 } catch (_: Exception) {}
-                if (direct != null) total = 1
+                // Simpan satu eksposur hanya jika sensor benar-benar melaporkan durasi yang diminta.
+                val actual = direct?.second?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                if (actual >= ns * 9 / 10) total = 1
                 else {
+                    direct?.first?.close()
+                    direct = null
                     s.abortCaptures()
                     Thread.sleep(500)
                     while (true) (images.poll() ?: break).close()
