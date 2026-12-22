@@ -137,7 +137,7 @@ private fun NyxCameraScreen() {
                     frameTarget = frameCount
                     message = "Mengambil frame 0/$frameTarget…"
                     scope.launch {
-                        val actualFrames = withContext(Dispatchers.IO) {
+                        val resultMessage = withContext(Dispatchers.IO) {
                             val perFrameSeconds = (shutter / frameCount).coerceAtMost(maxNativeSeconds)
                             controller.captureBurst(
                                 (perFrameSeconds * 1_000_000_000L).toLong(),
@@ -146,15 +146,11 @@ private fun NyxCameraScreen() {
                                 frameCount
                             ) { done ->
                                 progress = done
-                                message = "Mengambil frame $done/$frameTarget…"
+                                message = "Menerima frame $done/$frameTarget…"
                             }
                         }
                         busy = false
-                        message = if (actualFrames > 0) {
-                            "Capture selesai: $actualFrames/$frameTarget frame. Alignment dan stacking lanjutan belum aktif."
-                        } else {
-                            "Capture gagal. Coba kurangi shutter atau jumlah frame."
-                        }
+                        message = resultMessage
                     }
                 },
                 enabled = cameraReady && !busy,
