@@ -25,7 +25,7 @@ jobs:
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: NyxFrame-2.0.0-APKs
+          name: NyxFrame-3.0.0-Expert-APKs
           path: |
             app/build/outputs/apk/debug/*.apk
             app/build/outputs/apk/release/*.apk
