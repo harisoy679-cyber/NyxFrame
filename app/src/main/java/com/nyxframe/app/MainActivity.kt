@@ -64,7 +64,8 @@ private fun CameraScreen() {
     var tab by remember { mutableStateOf("SPEED") }
     var brighten by remember { mutableStateOf(true) }
     var lens by remember { mutableIntStateOf(0) }
-    var wb by remember { mutableIntStateOf(0) }
+    var wb by remember { mutableIntStateOf(5500) }
+    val ring = remember { androidx.compose.animation.core.Animatable(0f) }
     var align by remember { mutableStateOf(true) }
     var grid by remember { mutableStateOf(true) }
     var texture by remember { mutableStateOf<TextureView?>(null) }
@@ -77,7 +78,6 @@ private fun CameraScreen() {
     val accent = if (red) Color(0xFFFF3B30) else Color(0xFFFFC627)
     val text = if (red) Color(0xFFB0261E) else Color(0xFFEDEAE3)
     val panel = Color(0xFF12141B)
-    val whites = listOf(1 to "AUTO", 5 to "SIANG", 6 to "AWAN", 2 to "PIJAR", 3 to "NEON")
 
     LaunchedEffect(texture) {
         while (true) {
@@ -94,7 +94,7 @@ private fun CameraScreen() {
         }
     }
     LaunchedEffect(status, speed, iso, focus, busy, wb) {
-        camera?.wb = whites[wb].first
+        camera?.kelvin = wb
         if (!busy) camera?.updatePreview(speeds[speed], iso.toInt(), focus)
     }
     DisposableEffect(Unit) { onDispose { camera?.close() } }
@@ -107,7 +107,6 @@ private fun CameraScreen() {
     }
 
     Column(Modifier.fillMaxSize().background(Color.Black).systemBarsPadding(), horizontalAlignment = Alignment.CenterHorizontally) {
-        // Bar atas: tiga tombol sama lebar; pengaturan lain ada di dalam MENU.
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
             chip("MENU", if (menu == "MENU") "▲" else "▼", menu == "MENU") { menu = if (menu == "MENU") "" else "MENU" }
             chip("TIMER", if (timer == 0) "OFF" else "${timer}s", menu == "TIMER" || timer > 0) { menu = if (menu == "TIMER") "" else "TIMER" }
@@ -180,16 +179,20 @@ private fun CameraScreen() {
                     .filter { it in c.minIso..c.maxIso } + c.minIso + c.maxIso).distinct().sorted()
                 if (tab == "SPEED" && c.manual) Ruler(speeds.map(::label), speed, !busy, accent, text) { speed = it }
                 if (tab == "ISO" && c.manual) Ruler(isos.map { "$it" }, isos.indices.minBy { kotlin.math.abs(isos[it] - iso) }, !busy, accent, text) { iso = isos[it].toFloat() }
-                if (tab == "WB") Ruler(whites.map { it.second }, wb, !busy, accent, text) { wb = it }
+                if (tab == "WB") Ruler((23..100).map { "${it * 100}" }, wb / 100 - 23, !busy, accent, text) { wb = (it + 23) * 100 }
                 if (tab == "FOCUS" && c.minFocus > 0f) Ruler(List(41) { if (it == 0) "∞" else "%.2f".format(c.minFocus * it / 40) }, (focus / c.minFocus * 40).roundToInt(), !busy, accent, text) { focus = c.minFocus * it / 40 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    chip("WB", whites[wb].second, tab == "WB") { tab = "WB" }
+                    chip("WB", "$wb", tab == "WB") { tab = "WB" }
                     chip("SPEED", if (c.manual) label(speeds[speed]) else "AUTO", tab == "SPEED") { tab = "SPEED" }
                     chip("ISO", if (c.manual) "${iso.toInt()}" else "AUTO", tab == "ISO") { tab = "ISO" }
                     chip("FOCUS", if (c.minFocus == 0f) "TETAP" else if (focus == 0f) "∞" else "%.1f".format(focus), tab == "FOCUS") { tab = "FOCUS" }
                 }
                 val count = c.frames(speeds[speed])
                 Text((if (!c.manual) "AUTO • $count frame" else if (count == 1) "EKSPOSUR MURNI • 1 frame" else "STACKING • $count frame") + " • maks sensor ${"%.2f".format(c.maxExposure)}s", color = text, fontSize = 11.sp)
+                Box(contentAlignment = Alignment.Center) {
+                Canvas(Modifier.size(90.dp)) {
+                    drawArc(accent, -90f, 360f * ring.value, false, style = androidx.compose.ui.graphics.drawscope.Stroke(5.dp.toPx()))
+                }
                 Box(Modifier.padding(12.dp).size(72.dp).border(4.dp, text, CircleShape).padding(8.dp)
                     .background(if (busy) Color.Gray else accent, CircleShape)
                     .clickable(enabled = !busy && status != "Menyiapkan…") {
@@ -197,6 +200,10 @@ private fun CameraScreen() {
                         c.align = align
                         scope.launch {
                             for (i in timer downTo 1) { status = "Timer $i"; delay(1000) }
+                            val spin = launch {
+                                ring.snapTo(0f)
+                                ring.animateTo(1f, androidx.compose.animation.core.tween((speeds[speed] * 1000).toInt(), easing = androidx.compose.animation.core.LinearEasing))
+                            }
                             status = withContext(Dispatchers.IO) {
                                 c.capture(speeds[speed], iso.toInt(), focus, brighten) { n, total ->
                                     Handler(Looper.getMainLooper()).post {
@@ -204,9 +211,12 @@ private fun CameraScreen() {
                                     }
                                 }
                             }
+                            spin.cancel()
+                            ring.snapTo(0f)
                             busy = false
                         }
                     })
+                }
             }
         }
     }
