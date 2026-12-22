@@ -8,6 +8,7 @@ import android.hardware.camera2.*
 import android.media.*
 import android.os.*
 import android.provider.MediaStore
+import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
 import android.util.Size
 import android.view.Surface
@@ -30,6 +31,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
     private val id = ids[Math.floorMod(lens, ids.size)]
     var kelvin = 5500
     var thumbnail: Bitmap? = null
+    @Volatile var lastSavedUri: Uri? = null
     private var transform: android.hardware.camera2.params.ColorSpaceTransform? = null
     var align = true
     val force = true
@@ -408,11 +410,14 @@ class CameraController(private val context: Context, lens: Int = 0) {
             }
             val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
             context.contentResolver.openOutputStream(uri)!!.use(write)
+            lastSavedUri = uri
         } else {
             val dir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
                 ?: context.filesDir
             if (!dir.exists() && !dir.mkdirs()) throw IllegalStateException("Folder penyimpanan tidak dapat dibuat")
-            File(dir, name).outputStream().use(write)
+            val file = File(dir, name)
+            file.outputStream().use(write)
+            lastSavedUri = Uri.fromFile(file)
         }
         return "Tersimpan: $name"
     }
