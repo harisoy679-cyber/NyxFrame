@@ -61,7 +61,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
 
     fun open(texture: SurfaceTexture, onState: (String) -> Unit) {
         val format = if (raw) ImageFormat.RAW_SENSOR else ImageFormat.JPEG
-        val sizes = map.getOutputSizes(format) ?: emptyArray()
+        val sizes = (map.getOutputSizes(format) ?: emptyArray()) + (map.getHighResolutionOutputSizes(format) ?: emptyArray())
         val size = sizes.maxByOrNull { it.width.toLong() * it.height }
             ?: throw IllegalStateException("Ukuran output kamera tidak tersedia untuk format $format")
         val view = map.getOutputSizes(SurfaceTexture::class.java)
@@ -98,6 +98,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
     }
 
     private fun CaptureRequest.Builder.apply(exposureNs: Long, iso: Int, focus: Float, clamp: Boolean = true) {
+        whiteBalance()
         val modes = chars.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)
         if (modes?.contains(wb) == true) set(CaptureRequest.CONTROL_AWB_MODE, wb)
         if (minFocus > 0f) {
@@ -113,12 +114,58 @@ class CameraController(private val context: Context, lens: Int = 0) {
         }
     }
 
+    // Perkiraan warna benda hitam (Tanner Helland) untuk suhu tertentu.
+    private fun tint(k: Int): DoubleArray {
+        val t = k / 100.0
+        val r = if (t <= 66) 255.0 else 329.7 * Math.pow(t - 60, -0.1332)
+        val g = if (t <= 66) 99.47 * Math.log(t) - 161.12 else 288.12 * Math.pow(t - 60, -0.0755)
+        val b = if (t >= 66) 255.0 else 138.52 * Math.log(t - 10) - 305.04
+        return doubleArrayOf(r.coerceIn(1.0, 255.0), g.coerceIn(1.0, 255.0), b.coerceIn(1.0, 255.0))
+    }
+
+    private fun CaptureRequest.Builder.whiteBalance() {
+        val matrix = transform
+        if (postProcessing && matrix != null) {
+            val ref = tint(5500)
+            val now = tint(kelvin)
+            val red = 2.0 * (ref[0] / ref[1]) / (now[0] / now[1])
+            val blue = 1.7 * (ref[2] / ref[1]) / (now[2] / now[1])
+            set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
+            set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+            set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, matrix)
+            set(CaptureRequest.COLOR_CORRECTION_GAINS, android.hardware.camera2.params.RggbChannelVector(
+                red.toFloat().coerceAtLeast(1f), 1f, 1f, blue.toFloat().coerceAtLeast(1f)))
+        } else {
+            val mode = if (postProcessing) CaptureRequest.CONTROL_AWB_MODE_AUTO
+                else if (kelvin < 3500) CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
+                else if (kelvin < 4500) CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT
+                else if (kelvin < 6000) CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
+                else CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
+            if (chars.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)?.contains(mode) == true) {
+                set(CaptureRequest.CONTROL_AWB_MODE, mode)
+            }
+        }
+    }
+
     fun updatePreview(seconds: Double, iso: Int, focus: Float) {
         try {
             val b = device?.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW) ?: return
             b.addTarget(preview!!)
             b.apply((minOf(seconds, 0.1) * 1e9).toLong(), iso, focus)
-            session?.setRepeatingRequest(b.build(), null, handler)
+            if (manual) {
+                val sensor = minOf(12000, maxIso)
+                if (android.os.Build.VERSION.SDK_INT >= 24) chars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)?.let {
+                    b.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, (1_200_000 / sensor).coerceIn(it.lower, it.upper))
+                }
+            }
+            session?.setRepeatingRequest(b.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(cs: CameraCaptureSession, r: CaptureRequest, t: TotalCaptureResult) {
+                    if (transform == null && postProcessing) {
+                        transform = t.get(CaptureResult.COLOR_CORRECTION_TRANSFORM) ?: return
+                        updatePreview(seconds, iso, focus)
+                    }
+                }
+            }, handler)
         } catch (_: Exception) {}
     }
 
@@ -134,6 +181,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
         var last: TotalCaptureResult? = null
         try {
             s.stopRepeating()
+            System.gc()
             while (true) (images.poll() ?: break).close()
             val request = device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(reader!!.surface)
@@ -209,7 +257,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
             }
             val saved = if (raw) saveDng(sum!!, w, h, total, brighten, last!!) else saveJpeg(sum!!, w, h, total, brighten)
             val sensor = (last!!.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L) / 1e9
-            return saved + (if (total == 1) " (1 eksposur" else " (stacking $total") + ", SENSOR ${"%.2f".format(sensor)}s)"
+            return saved + " %.1f MP".format(w * h / 1e6) + (if (total == 1) " (1 eksposur" else " (stacking $total") + ", SENSOR ${"%.2f".format(sensor)}s)"
         } catch (e: Throwable) {
             return "Gagal: ${e.message}"
         }
