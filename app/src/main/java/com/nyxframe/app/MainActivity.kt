@@ -311,7 +311,6 @@ private fun CameraScreen() {
                             busy = false
                         }
                     })
-                }
                 lastPhoto?.let { photo ->
                     Box(
                         Modifier.align(Alignment.CenterEnd)
@@ -341,6 +340,7 @@ private fun CameraScreen() {
                             contentScale = ContentScale.Crop
                         )
                     }
+                }
                 }
             }
         }
