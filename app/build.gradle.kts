@@ -40,5 +40,5 @@ dependencies {
     implementation("androidx.camera:camera-view:1.3.1")
     implementation("org.opencv:opencv:4.9.0")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
-    implementation("com.google.android.gms:play-services-location:21.1.0")
+    implementation("com.google.android.gms:play-services-location:21.4.0")
 }
