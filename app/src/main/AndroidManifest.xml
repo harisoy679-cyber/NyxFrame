@@ -5,7 +5,7 @@
     <application
         android:allowBackup="true"
         android:largeHeap="true"
-        android:label="NyxFrame"
+        android:label="NyxCamera"
         android:icon="@drawable/ic_logo"
         android:theme="@style/Theme.NyxFrame">
         <activity
