@@ -352,13 +352,15 @@ private fun CameraScreen() {
                     color = textColor, fontSize = 11.sp
                 )
 
-                // Tombol rana dan thumbnail berada dalam satu Row agar thumbnail selalu di sisi kanan rana.
-                Row(
+                // Rana selalu tepat di tengah layar; thumbnail ditumpangkan di sebelah kanannya.
+                Box(
                     Modifier.fillMaxWidth().height(94.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(Modifier.size(90.dp), contentAlignment = Alignment.Center) {
+                    Box(
+                        Modifier.size(90.dp).align(Alignment.Center),
+                        contentAlignment = Alignment.Center
+                    ) {
                         Canvas(Modifier.fillMaxSize()) {
                             drawArc(accent, -90f, 360f * ring.value, false,
                                 style = androidx.compose.ui.graphics.drawscope.Stroke(5.dp.toPx()))
@@ -415,10 +417,10 @@ private fun CameraScreen() {
                         )
                     }
 
-                    Spacer(Modifier.width(10.dp))
-                    // Slot thumbnail selalu disediakan agar kemunculan foto tidak mengubah posisi tombol rana.
+                    lastPhoto?.let { photo ->
                     Box(
-                        Modifier.size(width = 54.dp, height = 68.dp)
+                        Modifier.align(Alignment.Center).offset(x = 78.dp)
+                            .size(width = 54.dp, height = 68.dp)
                             .border(
                                 if (lastPhoto != null) 2.dp else 0.dp,
                                 if (lastPhoto != null) accent else Color.Transparent,
@@ -427,7 +429,6 @@ private fun CameraScreen() {
                             .clip(RoundedCornerShape(7.dp))
                             .background(Color(0xCC12141B))
                     ) {
-                        lastPhoto?.let { photo ->
                             Image(
                                 bitmap = photo.asImageBitmap(),
                                 contentDescription = "Buka foto terakhir di Galeri",
@@ -447,8 +448,8 @@ private fun CameraScreen() {
                                     },
                                 contentScale = ContentScale.Crop
                             )
-                        }
-                    } ?: Spacer(Modifier.size(width = 54.dp, height = 68.dp))
+                    }
+                    }
                 }
             }
         }
