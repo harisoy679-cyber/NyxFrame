@@ -29,8 +29,8 @@ class CameraController(private val context: Context, lens: Int = 0) {
         val characteristics = manager.getCameraCharacteristics(cameraId)
         val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?: return 0L
-        val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR).orEmpty() +
-            (map.getHighResolutionOutputSizes(ImageFormat.RAW_SENSOR) ?: emptyArray())
+        val rawSizes = (map.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList() ?: emptyList()) +
+            (map.getHighResolutionOutputSizes(ImageFormat.RAW_SENSOR)?.toList() ?: emptyList())
         val sizes = if (rawSizes.isNotEmpty()) rawSizes else
             (map.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()).toList()
         return sizes.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L
