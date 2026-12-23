@@ -23,9 +23,23 @@ import kotlin.math.ceil
 @SuppressLint("MissingPermission")
 class CameraController(private val context: Context, lens: Int = 0) {
     private val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    // Urutkan kamera belakang berdasarkan resolusi RAW tertinggi agar lensa utama
+    // beresolusi terbesar menjadi pilihan pertama (default).
+    private fun maxOutputArea(cameraId: String): Long {
+        val characteristics = manager.getCameraCharacteristics(cameraId)
+        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?: return 0L
+        val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR).orEmpty() +
+            (map.getHighResolutionOutputSizes(ImageFormat.RAW_SENSOR) ?: emptyArray())
+        val sizes = if (rawSizes.isNotEmpty()) rawSizes else
+            (map.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()).toList()
+        return sizes.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L
+    }
+
     private val ids = manager.cameraIdList.filter {
         manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
     }.ifEmpty { manager.cameraIdList.toList() }
+        .sortedByDescending { maxOutputArea(it) }
     init { require(ids.isNotEmpty()) { "Perangkat tidak memiliki kamera yang dapat digunakan" } }
     val lenses = ids.size
     private val id = ids[Math.floorMod(lens, ids.size)]
@@ -67,8 +81,12 @@ class CameraController(private val context: Context, lens: Int = 0) {
     fun open(texture: SurfaceTexture, onState: (String) -> Unit) {
         check(!closed) { "CameraController sudah ditutup; buat controller baru" }
         val format = if (raw) ImageFormat.RAW_SENSOR else ImageFormat.JPEG
-        val sizes = (map.getOutputSizes(format) ?: emptyArray()) + (map.getHighResolutionOutputSizes(format) ?: emptyArray())
-        val size = sizes.maxByOrNull { it.width.toLong() * it.height }
+        // Gunakan ukuran sensor RAW terbesar yang benar-benar dilaporkan perangkat.
+        // Gabungkan regular dan high-resolution outputs, lalu hilangkan duplikasi.
+        val sizes = ((map.getOutputSizes(format) ?: emptyArray()).toList() +
+            (map.getHighResolutionOutputSizes(format) ?: emptyArray()).toList())
+            .distinctBy { it.width to it.height }
+        val size = sizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
             ?: throw IllegalStateException("Ukuran output kamera tidak tersedia untuk format $format")
         val view = map.getOutputSizes(SurfaceTexture::class.java)
             .filter { it.width <= 1920 && it.width * 3 == it.height * 4 }
