@@ -424,7 +424,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/NyxFrame")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/NyxCamera")
             }
             val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
             context.contentResolver.openOutputStream(uri)!!.use(write)
