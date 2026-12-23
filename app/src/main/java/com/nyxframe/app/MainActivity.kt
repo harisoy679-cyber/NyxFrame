@@ -416,30 +416,35 @@ private fun CameraScreen() {
                     }
 
                     Spacer(Modifier.width(10.dp))
-                    lastPhoto?.let { photo ->
-                        Box(
-                            Modifier.size(width = 54.dp, height = 68.dp)
-                                .border(2.dp, accent, RoundedCornerShape(8.dp))
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(Color(0xCC12141B))
-                                .clickable(enabled = lastPhotoUri != null && !busy) {
-                                    val uri = lastPhotoUri
-                                    if (uri != null) {
-                                        try {
-                                            val mime = context.contentResolver.getType(uri) ?: "image/*"
-                                            val viewIntent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
-                                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                            context.startActivity(Intent.createChooser(viewIntent, "Buka foto dengan"))
-                                        } catch (_: Exception) {
-                                            status = "Foto tidak dapat dibuka"
-                                        }
-                                    }
-                                }
-                        ) {
+                    // Slot thumbnail selalu disediakan agar kemunculan foto tidak mengubah posisi tombol rana.
+                    Box(
+                        Modifier.size(width = 54.dp, height = 68.dp)
+                            .border(
+                                if (lastPhoto != null) 2.dp else 0.dp,
+                                if (lastPhoto != null) accent else Color.Transparent,
+                                RoundedCornerShape(8.dp)
+                            )
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(Color(0xCC12141B))
+                    ) {
+                        lastPhoto?.let { photo ->
                             Image(
                                 bitmap = photo.asImageBitmap(),
                                 contentDescription = "Buka foto terakhir di Galeri",
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier.fillMaxSize()
+                                    .clickable(enabled = lastPhotoUri != null && !busy) {
+                                        val uri = lastPhotoUri
+                                        if (uri != null) {
+                                            try {
+                                                val mime = context.contentResolver.getType(uri) ?: "image/*"
+                                                val viewIntent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+                                                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                context.startActivity(Intent.createChooser(viewIntent, "Buka foto dengan"))
+                                            } catch (_: Exception) {
+                                                status = "Foto tidak dapat dibuka"
+                                            }
+                                        }
+                                    },
                                 contentScale = ContentScale.Crop
                             )
                         }
