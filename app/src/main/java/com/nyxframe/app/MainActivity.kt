@@ -36,6 +36,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -79,7 +80,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private val speeds = listOf(1 / 30.0, 1 / 15.0, 1 / 8.0, 0.25, 0.5) + (1..30).map { it.toDouble() } + 45.0
+private val speeds = listOf(1 / 30.0, 1 / 15.0, 1 / 8.0, 0.25, 0.5) + (1..30).map { it.toDouble() } + 45.0 + 50.0 + 55.0 + 60.0
 private fun label(s: Double) = if (s < 1) "1/${(1 / s).roundToInt()}" else "${s.toInt()}s"
 
 @Composable
@@ -100,8 +101,10 @@ private fun CameraScreen() {
     var lens by remember { mutableIntStateOf(prefs.getInt("lens", 0).coerceAtLeast(0)) }
     val holding = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     var timed by remember { mutableStateOf(false) }
+    var burstCounter by remember { mutableStateOf("") }
+    var burstPanel by remember { mutableStateOf(false) }
     var running by remember { mutableStateOf(false) }
-    val counts = listOf(10, 20, 30, 50, 100, 200, 300, 600, 0) // 0 = tanpa batas
+    val counts = listOf(10, 20, 30, 50, 100, 200, 300, 400, 500, 600, 0) // 0 = tanpa batas
     var countIndex by remember { mutableIntStateOf(0) }
     var interval by remember { mutableIntStateOf(1) }
     var wb by remember { mutableIntStateOf(prefs.getInt("white_balance", 5500).coerceIn(2300, 10000)) }
@@ -229,14 +232,23 @@ private fun CameraScreen() {
                 timer = when (timer) { 0 -> 2; 2 -> 5; 5 -> 10; else -> 0 }
             }
             chip("FORMAT", if (camera?.raw == false) "JPEG" else "RAW", false) { }
-            chip("BURST", if (timed) "ON" else "OFF", timed) { timed = !timed }
+            chip("BURST", if (timed) "${if (counts[countIndex] == 0) "∞" else counts[countIndex]} • ${interval}s" else "OFF", timed) {
+                if (!timed) timed = true
+                burstPanel = true
+            }
         }
 
-        if (timed && !busy) {
-            Text("Jumlah foto", color = textColor, fontSize = 11.sp)
-            Ruler(counts.map { if (it == 0) "∞" else "$it" }, countIndex, true, accent, textColor) { countIndex = it }
-            Text("Jeda antar foto (detik)", color = textColor, fontSize = 11.sp)
-            Ruler((1..60).map { "$it" }, interval - 1, true, accent, textColor) { interval = it + 1 }
+        if (burstPanel) Dialog(onDismissRequest = { burstPanel = false }) {
+            Column(Modifier.fillMaxWidth().background(panel, RoundedCornerShape(24.dp)).padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("Burst berwaktu", color = textColor, fontSize = 18.sp)
+                chip("STATUS", if (timed) "AKTIF" else "MATI", timed) { timed = !timed }
+                Text("Jumlah foto", color = textColor, fontSize = 12.sp)
+                Ruler(counts.map { if (it == 0) "∞" else "$it" }, countIndex, true, accent, textColor) { countIndex = it }
+                Text("Jeda antar foto (detik)", color = textColor, fontSize = 12.sp)
+                Ruler((1..60).map { "$it" }, interval - 1, true, accent, textColor) { interval = it + 1 }
+                chip("", "SELESAI", true) { burstPanel = false }
+            }
         }
         if (settings) Dialog(
             onDismissRequest = { settings = false },
@@ -327,7 +339,9 @@ private fun CameraScreen() {
                         drawLine(lineColor, Offset(0f, size.height * i / 3), Offset(size.width, size.height * i / 3))
                     }
                 }
-                if (showHistogram) Canvas(Modifier.align(Alignment.TopEnd).padding(12.dp).size(96.dp, 40.dp).background(Color(0x88000000))) {
+                if (running) Text(burstCounter, color = accent, fontSize = 30.sp,
+            modifier = Modifier.align(Alignment.TopStart).padding(12.dp).background(Color(0x99000000), RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 4.dp))
+        if (showHistogram) Canvas(Modifier.align(Alignment.TopEnd).padding(12.dp).size(96.dp, 40.dp).background(Color(0x88000000))) {
                     val maximum = histogram.max().coerceAtLeast(1)
                     val barWidth = size.width / 32
                     histogram.forEachIndexed { index, value ->
@@ -434,16 +448,29 @@ private fun CameraScreen() {
                                 while (holding.get() && camera === current && (total == 0 || done < total)) {
                                     val start = System.currentTimeMillis()
                                     status = "Foto ${done + 1}/${if (total == 0) "∞" else "$total"} • ketuk rana untuk berhenti"
-                                    val result = withContext(Dispatchers.IO) {
-                                        current.capture(speeds[speed], iso.toInt(), focus, brighten) { _, _ -> }
+                                    val label = status
+                                    burstCounter = "$done/${if (total == 0) "∞" else "$total"}"
+                                    val spin = launch {
+                                        ring.snapTo(0f)
+                                        ring.animateTo(1f, tween((speeds[speed] * 1000).toInt().coerceAtLeast(300), easing = LinearEasing))
                                     }
+                                    val result = withContext(Dispatchers.IO) {
+                                        if (current.canSnap(speeds[speed])) current.snap(speeds[speed], iso.toInt(), focus)
+                                        else current.capture(speeds[speed], iso.toInt(), focus, brighten) { frame, frames ->
+                                            Handler(Looper.getMainLooper()).post { if (running) status = "$label • frame $frame/$frames" }
+                                        }
+                                    }
+                                    // Selesaikan satu putaran penuh sebelum lanjut.
+                                    if (result.startsWith("Gagal")) spin.cancel() else spin.join()
                                     if (result.startsWith("Gagal")) { status = "$result (setelah $done foto)"; return@launch }
                                     done++
+                                    burstCounter = "$done/${if (total == 0) "∞" else "$total"}"
                                     current.lastSavedUri?.let { lastPhotoUri = it; prefs.edit().putString("last_saved_uri", it.toString()).apply() }
                                     current.thumbnail?.let { lastPhoto = it.copy(Bitmap.Config.ARGB_8888, false) }
                                     // Jeda dihitung dari awal foto sebelumnya.
                                     while (holding.get() && (total == 0 || done < total) && System.currentTimeMillis() - start < interval * 1000L) delay(100)
                                 }
+                                ring.snapTo(0f)
                                 status = "Burst selesai: $done foto"
                             } finally {
                                 running = false
@@ -462,8 +489,12 @@ private fun CameraScreen() {
                         Modifier.size(90.dp).align(Alignment.Center),
                         contentAlignment = Alignment.Center
                     ) {
+                        // Saat burst, kotak di tengah menandakan ketuk untuk berhenti.
+                        if (running) Box(Modifier.size(22.dp).background(Color.Black, RoundedCornerShape(4.dp)).zIndex(1f))
+                        // Waktu eksposur habis tetapi foto masih diproses: tampilkan putaran loading.
+                        if (busy && ring.value >= 1f) CircularProgressIndicator(Modifier.fillMaxSize(), color = accent, strokeWidth = 5.dp)
                         Canvas(Modifier.fillMaxSize()) {
-                            drawArc(accent, -90f, 360f * ring.value, false,
+                            if (ring.value < 1f) drawArc(accent, -90f, 360f * ring.value, false,
                                 style = androidx.compose.ui.graphics.drawscope.Stroke(5.dp.toPx()))
                         }
                         Box(
