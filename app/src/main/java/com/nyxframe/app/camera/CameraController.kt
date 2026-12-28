@@ -64,8 +64,11 @@ class CameraController(private val context: Context, lens: Int = 0) {
     val minIso = isoRange?.lower ?: 100
     val maxIso = isoRange?.upper ?: 800
     val minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+    // false berarti Kelvin hanya dipetakan ke preset terdekat.
+    val exactKelvin get() = postProcessing && chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1) != null
     val raw = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps &&
-        (map.getOutputSizes(ImageFormat.RAW_SENSOR)?.isNotEmpty() == true)
+        (map.getOutputSizes(ImageFormat.RAW_SENSOR)?.isNotEmpty() == true ||
+            map.getHighResolutionOutputSizes(ImageFormat.RAW_SENSOR)?.isNotEmpty() == true)
 
     private val thread = HandlerThread("cam").apply { start() }
     private val handler = Handler(thread.looper)
@@ -78,6 +81,9 @@ class CameraController(private val context: Context, lens: Int = 0) {
 
     fun frames(seconds: Double) = if (manual) ceil(seconds / maxExposure - 1e-6).toInt().coerceIn(1, 450) else 16
 
+    private var jpegReader: ImageReader? = null
+    private val jpegs = LinkedBlockingQueue<Image>()
+
     fun open(texture: SurfaceTexture, onState: (String) -> Unit) {
         check(!closed) { "CameraController sudah ditutup; buat controller baru" }
         val format = if (raw) ImageFormat.RAW_SENSOR else ImageFormat.JPEG
@@ -86,14 +92,20 @@ class CameraController(private val context: Context, lens: Int = 0) {
         val sizes = ((map.getOutputSizes(format) ?: emptyArray()).toList() +
             (map.getHighResolutionOutputSizes(format) ?: emptyArray()).toList())
             .distinctBy { it.width to it.height }
-        val size = sizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        // Perkiraan byte per piksel saat stacking: RAW 8, JPEG 20. Sisakan ruang untuk aplikasi.
+        val limit = Runtime.getRuntime().maxMemory() * 6 / 10 / (if (raw) 8 else 20)
+        val fitting = sizes.filter { it.width.toLong() * it.height <= limit }.ifEmpty { sizes }
+        val size = fitting.maxByOrNull { it.width.toLong() * it.height.toLong() }
             ?: throw IllegalStateException("Ukuran output kamera tidak tersedia untuk format $format")
         val view = map.getOutputSizes(SurfaceTexture::class.java)
             .filter { it.width <= 1920 && it.width * 3 == it.height * 4 }
             .maxByOrNull { it.width } ?: Size(640, 480)
         texture.setDefaultBufferSize(view.width, view.height)
         preview = Surface(texture)
-        reader = ImageReader.newInstance(size.width, size.height, format, 2).apply {
+        val standard = (map.getOutputSizes(format) ?: emptyArray()).filter { it.width.toLong() * it.height <= limit }
+            .maxByOrNull { it.width.toLong() * it.height }
+        var current: Size = size
+        fun createReader(target: Size) = ImageReader.newInstance(target.width, target.height, format, 2).apply {
             setOnImageAvailableListener({ r ->
                 if (closed) {
                     try { r.acquireNextImage()?.close() } catch (_: Exception) {}
@@ -105,6 +117,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 }
             }, handler)
         }
+        reader = createReader(size)
         manager.openCamera(id, object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
                 if (closed) {
@@ -112,8 +125,9 @@ class CameraController(private val context: Context, lens: Int = 0) {
                     return
                 }
                 device = camera
-                @Suppress("DEPRECATION")
-                camera.createCaptureSession(listOf(preview!!, reader!!.surface), object : CameraCaptureSession.StateCallback() {
+                fun configure() {
+                    @Suppress("DEPRECATION")
+                    camera.createCaptureSession(listOfNotNull(preview, reader?.surface, jpegReader?.surface), object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(s: CameraCaptureSession) {
                         if (closed || device !== camera) {
                             s.close()
@@ -123,9 +137,22 @@ class CameraController(private val context: Context, lens: Int = 0) {
                         Handler(Looper.getMainLooper()).post { onState("Siap") }
                     }
                     override fun onConfigureFailed(s: CameraCaptureSession) {
-                        Handler(Looper.getMainLooper()).post { onState("Konfigurasi kamera gagal") }
+                        // Bila tiga output tidak didukung, ulangi tanpa output burst.
+                        if (jpegReader != null) {
+                            jpegReader?.close()
+                            jpegReader = null
+                            configure()
+                        } else if (standard != null && standard != current) {
+                            // Resolusi tinggi ditolak sesi: turun ke resolusi standar.
+                            reader?.close()
+                            current = standard
+                            reader = createReader(standard)
+                            configure()
+                        } else Handler(Looper.getMainLooper()).post { onState("Konfigurasi kamera gagal") }
                     }
                 }, handler)
+                }
+                configure()
             }
             override fun onDisconnected(camera: CameraDevice) {
                 if (device === camera) {
@@ -154,6 +181,10 @@ class CameraController(private val context: Context, lens: Int = 0) {
 
     private fun CaptureRequest.Builder.apply(exposureNs: Long, iso: Int, focus: Float, clamp: Boolean = true) {
         whiteBalance()
+        // Data tambahan untuk DNG: peta vignetting dan koreksi hot pixel.
+        if (raw) set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+        if (chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES)?.contains(CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY) == true)
+            set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
         if (minFocus > 0f) {
             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
@@ -167,29 +198,61 @@ class CameraController(private val context: Context, lens: Int = 0) {
         }
     }
 
-    // Perkiraan warna benda hitam (Tanner Helland) untuk suhu tertentu.
-    private fun tint(k: Int): DoubleArray {
-        val t = k / 100.0
-        val r = if (t <= 66) 255.0 else 329.7 * Math.pow(t - 60, -0.1332)
-        val g = if (t <= 66) 99.47 * Math.log(t) - 161.12 else 288.12 * Math.pow(t - 60, -0.0755)
-        val b = if (t >= 66) 255.0 else 138.52 * Math.log(t - 10) - 305.04
-        return doubleArrayOf(r.coerceIn(1.0, 255.0), g.coerceIn(1.0, 255.0), b.coerceIn(1.0, 255.0))
+    /** Gain putih untuk suhu tertentu, dari kalibrasi warna sensor (metode DNG). Null bila tidak tersedia. */
+    private fun sensorGains(k: Int): Pair<Float, Float>? {
+        val first = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1) ?: return null
+        val second = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)
+        fun kelvinOf(light: Int?) = when (light) {
+            3, 17 -> 2856.0
+            23 -> 5003.0
+            20 -> 5503.0
+            22 -> 7504.0
+            else -> 6504.0
+        }
+        val t1 = kelvinOf(chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1))
+        val t2 = kelvinOf(chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt())
+        // Bobot matriks kedua, diinterpolasi terhadap 1/Kelvin.
+        val weight = if (second == null || t1 == t2) 0.0 else ((1.0 / k - 1 / t1) / (1 / t2 - 1 / t1)).coerceIn(0.0, 1.0)
+
+        // Titik putih benda hitam (pendekatan Kim dkk.) dalam xy, lalu XYZ.
+        val t = k.toDouble()
+        val x = if (t <= 4000) -0.2661239e9 / (t * t * t) - 0.2343589e6 / (t * t) + 0.8776956e3 / t + 0.179910
+            else -3.0258469e9 / (t * t * t) + 2.1070379e6 / (t * t) + 0.2226347e3 / t + 0.240390
+        val y = when {
+            t <= 2222 -> -1.1063814 * x * x * x - 1.34811020 * x * x + 2.18555832 * x - 0.20219683
+            t <= 4000 -> -0.9549476 * x * x * x - 1.37418593 * x * x + 2.09137015 * x - 0.16748867
+            else -> 3.0817580 * x * x * x - 5.87338670 * x * x + 3.75112997 * x - 0.37001483
+        }
+        val xyz = doubleArrayOf(x / y, 1.0, (1 - x - y) / y)
+
+        fun multiply(m: android.hardware.camera2.params.ColorSpaceTransform, v: DoubleArray) =
+            DoubleArray(3) { row -> (0..2).sumOf { m.getElement(it, row).toDouble() * v[it] } }
+        fun neutralFor(m: android.hardware.camera2.params.ColorSpaceTransform,
+                       calibration: android.hardware.camera2.params.ColorSpaceTransform?): DoubleArray {
+            val reference = multiply(m, xyz)
+            return if (calibration == null) reference else multiply(calibration, reference)
+        }
+        val n1 = neutralFor(first, chars.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1))
+        val n2 = if (second == null) n1 else neutralFor(second, chars.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2))
+        val neutral = DoubleArray(3) { n1[it] * (1 - weight) + n2[it] * weight }
+        if (neutral.any { it <= 0.01 }) return null
+        return (neutral[1] / neutral[0]).toFloat() to (neutral[1] / neutral[2]).toFloat()
     }
 
     private fun CaptureRequest.Builder.whiteBalance() {
         val matrix = transform
-        if (postProcessing && matrix != null) {
-            val ref = tint(5500)
-            val now = tint(kelvin)
-            val red = 2.0 * (ref[0] / ref[1]) / (now[0] / now[1])
-            val blue = 1.7 * (ref[2] / ref[1]) / (now[2] / now[1])
+        val gains = sensorGains(kelvin)
+        if (postProcessing && matrix != null && gains != null) {
             set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
             set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
             set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, matrix)
+            // Gain terkecil dijaga 1.0 sesuai syarat Camera2.
+            val (red, blue) = gains
+            val base = minOf(1f, red, blue)
             set(CaptureRequest.COLOR_CORRECTION_GAINS, android.hardware.camera2.params.RggbChannelVector(
-                red.toFloat().coerceAtLeast(1f), 1f, 1f, blue.toFloat().coerceAtLeast(1f)))
+                red / base, 1f / base, 1f / base, blue / base))
         } else {
-            val mode = if (postProcessing) CaptureRequest.CONTROL_AWB_MODE_AUTO
+            val mode = if (postProcessing && gains != null) CaptureRequest.CONTROL_AWB_MODE_AUTO
                 else if (kelvin < 3500) CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
                 else if (kelvin < 4500) CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT
                 else if (kelvin < 6000) CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
@@ -242,12 +305,26 @@ class CameraController(private val context: Context, lens: Int = 0) {
             }.build()
             fun shot(req: CaptureRequest, wait: Long): Pair<Image, TotalCaptureResult>? {
                 val results = LinkedBlockingQueue<TotalCaptureResult>()
+                val failed = java.util.concurrent.atomic.AtomicBoolean(false)
                 s.capture(req, object : CameraCaptureSession.CaptureCallback() {
                     override fun onCaptureCompleted(cs: CameraCaptureSession, r: CaptureRequest, t: TotalCaptureResult) { results.put(t) }
+                    override fun onCaptureFailed(cs: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) { failed.set(true) }
                 }, handler)
-                val image = images.poll(wait, TimeUnit.SECONDS) ?: return null
-                val result = results.poll(10, TimeUnit.SECONDS) ?: run { image.close(); return null }
-                return image to result
+                val deadline = SystemClock.elapsedRealtime() + wait * 1000
+                fun alive() = !closed && !failed.get() && SystemClock.elapsedRealtime() < deadline
+                var result: TotalCaptureResult? = null
+                while (result == null) {
+                    if (!alive()) return null
+                    result = results.poll(200, TimeUnit.MILLISECONDS)
+                }
+                val stamp = result.get(CaptureResult.SENSOR_TIMESTAMP)
+                while (alive()) {
+                    val image = images.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                    // Gambar sisa frame lain dibuang agar tidak tertukar.
+                    if (stamp == null || image.timestamp == stamp) return image to result
+                    image.close()
+                }
+                return null
             }
 
             var direct: Pair<Image, TotalCaptureResult>? = null
@@ -272,13 +349,13 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 }
             }
             for (n in 1..total) {
-                val (image, result) = direct ?: shot(request, (maxExposure * 2 + 10).toLong()) ?: return "Gagal: frame $n tidak diterima"
+                val (image, result) = direct ?: shot(request, (maxExposure * 2 + 10).toLong()) ?: throw IllegalStateException("frame $n tidak diterima")
                 image.use {
                     w = it.width
                     h = it.height
                     val plane = it.planes[0]
                     if (raw) {
-                        val acc = sum ?: IntArray(w * h).also { a -> sum = a }
+                        val acc = sum ?: newBuffer(w.toLong() * h, 0L).also { a -> sum = a }
                         val data = plane.buffer.duplicate().order(ByteOrder.nativeOrder())
                         val base = data.position()
                         val rowStride = plane.rowStride
@@ -296,7 +373,8 @@ class CameraController(private val context: Context, lens: Int = 0) {
                     } else {
                         val bytes = ByteArray(plane.buffer.remaining()).also { b -> plane.buffer.get(b) }
                         val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        val acc = sum ?: IntArray(w * h * 3).also { a -> sum = a }
+                            ?: throw IllegalStateException("JPEG dari kamera tidak bisa dibaca")
+                        val acc = sum ?: newBuffer(w.toLong() * h * 3, w.toLong() * h * 4).also { a -> sum = a }
                         val row = IntArray(w)
                         for (y in 0 until h) {
                             bitmap.getPixels(row, 0, w, 0, y, w, 1)
@@ -312,6 +390,8 @@ class CameraController(private val context: Context, lens: Int = 0) {
             val sensor = (last!!.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L) / 1e9
             return saved + " %.1f MP".format(w * h / 1e6) + (if (total == 1) " (1 eksposur" else " (stacking $total") + ", SENSOR ${"%.2f".format(sensor)}s)"
         } catch (e: Throwable) {
+            try { s.abortCaptures() } catch (_: Exception) {}
+            while (true) (images.poll() ?: break).close()
             return "Gagal: ${e.message}"
         }
     }
@@ -347,14 +427,16 @@ class CameraController(private val context: Context, lens: Int = 0) {
     }
 
     private fun saveDng(sum: IntArray, w: Int, h: Int, n: Int, brighten: Boolean, result: TotalCaptureResult): String {
-        val black = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)!!
-        val white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)!!
-        val out = ByteBuffer.allocateDirect(w * h * 2).order(ByteOrder.nativeOrder())
-        for (y in 0 until h) for (x in 0 until w) {
-            val i = y * w + x
-            val b = black.getOffsetForIndex(x % 2, y % 2)
-            val v = if (brighten) sum[i] - b * (n - 1) else sum[i] / n
-            out.putShort(i * 2, v.coerceIn(0, white).toShort())
+        val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)!!
+        // Level per frame lebih akurat daripada nilai statis, bila perangkat melaporkannya.
+        val dynamic = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+        val black = FloatArray(4) { dynamic?.get(it) ?: pattern.getOffsetForIndex(it % 2, it / 2).toFloat() }
+        val white = result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)
+            ?: chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)!!
+        fun value(i: Int): Int {
+            val v = if (brighten) sum[i] - Math.round(black[(i / w % 2) * 2 + i % w % 2] * (n - 1))
+                else (sum[i] + n / 2) / n
+            return v.coerceIn(0, white)
         }
         val rotation = when (chars.get(CameraCharacteristics.SENSOR_ORIENTATION)) {
             90 -> ExifInterface.ORIENTATION_ROTATE_90
@@ -362,9 +444,31 @@ class CameraController(private val context: Context, lens: Int = 0) {
             270 -> ExifInterface.ORIENTATION_ROTATE_270
             else -> ExifInterface.ORIENTATION_NORMAL
         }
-        val small = makeRawThumbnail(w, h, out, black, white)
+        val small = makeRawThumbnail(w, h, ::value, black, white, result)
         val saved = save("dng", "image/x-adobe-dng") { stream ->
-            DngCreator(chars, result).use { it.setOrientation(rotation); it.writeByteBuffer(stream, Size(w, h), out, 0) }
+            DngCreator(chars, result).use { it.setOrientation(rotation); // Piksel dibuat saat ditulis, jadi tidak perlu salinan seukuran gambar di RAM.
+                var position = 0L
+                val pixels = object : java.io.InputStream() {
+                    override fun read(): Int {
+                        if (position >= w * h * 2L) return -1
+                        val v = value((position / 2).toInt())
+                        // Urutan byte native (little endian), sama seperti buffer sensor.
+                        val byte = if (position % 2 == 0L) v and 255 else v shr 8
+                        position++
+                        return byte
+                    }
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        if (position >= w * h * 2L) return -1
+                        var count = 0
+                        while (count < len) {
+                            val next = read()
+                            if (next < 0) break
+                            b[off + count++] = next.toByte()
+                        }
+                        return count
+                    }
+                }
+                it.writeInputStream(stream, Size(w, h), pixels, 0) }
         }
         thumbnail = rotateThumbnail(small)
         return saved
@@ -389,22 +493,31 @@ class CameraController(private val context: Context, lens: Int = 0) {
     }
 
 
-    private fun makeRawThumbnail(w: Int, h: Int, data: ByteBuffer, black: android.hardware.camera2.params.BlackLevelPattern, white: Int): Bitmap {
+    private fun makeRawThumbnail(w: Int, h: Int, value: (Int) -> Int, black: FloatArray, white: Int, result: TotalCaptureResult): Bitmap {
+        val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
+        val rx = cfa % 2
+        val ry = cfa / 2 % 2
+        val neutral = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
+        fun gain(i: Int) = neutral?.let { it[1].toDouble() / it[i].toDouble().coerceAtLeast(0.05) } ?: 1.0
+        val redGain = gain(0)
+        val blueGain = gain(2)
         val step = maxOf(2, (w / 640 / 2) * 2)
         val outW = (w / step).coerceAtLeast(1)
         val outH = (h / step).coerceAtLeast(1)
         val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        fun sample(x: Int, y: Int): Int {
-            val rawValue = data.getShort((y * w + x) * 2).toInt() and 0xffff
-            val blackLevel = black.getOffsetForIndex(x and 1, y and 1)
+        fun sample(x: Int, y: Int, gain: Double = 1.0): Int {
+            val rawValue = value(y * w + x)
+            val blackLevel = black[(y and 1) * 2 + (x and 1)].toInt()
             val range = (white - blackLevel).coerceAtLeast(1)
-            val linear = ((rawValue - blackLevel).toDouble() / range).coerceIn(0.0, 1.0)
+            val linear = ((rawValue - blackLevel).toDouble() / range * gain).coerceIn(0.0, 1.0)
             return (Math.pow(linear, 1.0 / 2.2) * 255.0).toInt()
         }
         for (j in 0 until outH) for (i in 0 until outW) {
             val x = (i * step).coerceAtMost(w - 2)
             val y = (j * step).coerceAtMost(h - 2)
-            bitmap.setPixel(i, j, Color.rgb(sample(x, y), (sample(x + 1, y) + sample(x, y + 1)) / 2, sample(x + 1, y + 1)))
+            bitmap.setPixel(i, j, Color.rgb(sample(x + rx, y + ry, redGain),
+                (sample(x + 1 - rx, y + ry) + sample(x + rx, y + 1 - ry)) / 2,
+                sample(x + 1 - rx, y + 1 - ry, blueGain)))
         }
         return bitmap
     }
@@ -418,6 +531,15 @@ class CameraController(private val context: Context, lens: Int = 0) {
         }
     }
 
+    private fun newBuffer(count: Long, extra: Long): IntArray {
+        val runtime = Runtime.getRuntime()
+        val free = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory())
+        // Sisakan 32 MB untuk preview dan tampilan.
+        if (count > Int.MAX_VALUE || count * 4 + extra + 32_000_000L > free)
+            throw IllegalStateException("Memori HP tidak cukup untuk resolusi ini")
+        return IntArray(count.toInt())
+    }
+
     private fun save(ext: String, mime: String, write: (OutputStream) -> Unit): String {
         val name = "Nyx_${System.currentTimeMillis()}.$ext"
         if (Build.VERSION.SDK_INT >= 29) {
@@ -427,14 +549,25 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/NyxCamera")
             }
             val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
-            context.contentResolver.openOutputStream(uri)!!.use(write)
+            try {
+                (context.contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("Berkas tidak dapat dibuka")).use(write)
+            } catch (e: Throwable) {
+                context.contentResolver.delete(uri, null, null)
+                throw e
+            }
             lastSavedUri = uri
         } else {
             val dir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
                 ?: context.filesDir
             if (!dir.exists() && !dir.mkdirs()) throw IllegalStateException("Folder penyimpanan tidak dapat dibuat")
             val file = File(dir, name)
-            file.outputStream().use(write)
+            try {
+                file.outputStream().use(write)
+            } catch (e: Throwable) {
+                file.delete()
+                throw e
+            }
             lastSavedUri = Uri.fromFile(file)
         }
         return "Tersimpan: $name"
@@ -447,6 +580,8 @@ class CameraController(private val context: Context, lens: Int = 0) {
         val oldDevice = device
         val oldReader = reader
         val oldPreview = preview
+        try { jpegReader?.close() } catch (_: Exception) {}
+        jpegReader = null
         session = null
         device = null
         reader = null
