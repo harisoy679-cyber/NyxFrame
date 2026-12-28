@@ -128,7 +128,8 @@ private fun CameraScreen() {
     // Perbarui layar setelah penyimpanan di latar belakang selesai.
     SideEffect {
         val saving = camera
-        saving?.onSaved = { message ->
+        if (saving != null) {
+        saving.onSaved = { message ->
             Handler(Looper.getMainLooper()).post {
                 if (!busy) status = message
                 saving.lastSavedUri?.let { uri ->
@@ -145,6 +146,7 @@ private fun CameraScreen() {
                     }
                 }
             }
+        }
         }
     }
     val accent = if (red) Color(0xFFFF3B30) else Color(0xFFFFC627)
