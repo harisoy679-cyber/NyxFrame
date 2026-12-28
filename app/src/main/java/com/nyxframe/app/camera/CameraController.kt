@@ -65,7 +65,8 @@ class CameraController(private val context: Context, lens: Int = 0) {
     val maxIso = isoRange?.upper ?: 800
     val minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
     val raw = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps &&
-        (map.getOutputSizes(ImageFormat.RAW_SENSOR)?.isNotEmpty() == true)
+        ((map.getOutputSizes(ImageFormat.RAW_SENSOR)?.isNotEmpty() == true) ||
+            (map.getHighResolutionOutputSizes(ImageFormat.RAW_SENSOR)?.isNotEmpty() == true))
 
     private val thread = HandlerThread("cam").apply { start() }
     private val handler = Handler(thread.looper)
@@ -86,8 +87,14 @@ class CameraController(private val context: Context, lens: Int = 0) {
         val sizes = ((map.getOutputSizes(format) ?: emptyArray()).toList() +
             (map.getHighResolutionOutputSizes(format) ?: emptyArray()).toList())
             .distinctBy { it.width to it.height }
-        val size = sizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
-            ?: throw IllegalStateException("Ukuran output kamera tidak tersedia untuk format $format")
+        // Sisakan headroom untuk accumulator, buffer DNG/JPEG, bitmap, dan runtime.
+        // Jangan memilih resolusi sensor yang berisiko membuat proses aplikasi kehabisan RAM.
+        val bytesPerPixelBudget = if (raw) 8L else 20L
+        val memoryBudget = Runtime.getRuntime().maxMemory() * 6L / 10L
+        val size = sizes
+            .filter { it.width.toLong() * it.height.toLong() * bytesPerPixelBudget <= memoryBudget }
+            .maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: throw IllegalStateException("Resolusi kamera terlalu besar untuk memori yang tersedia")
         val view = map.getOutputSizes(SurfaceTexture::class.java)
             .filter { it.width <= 1920 && it.width * 3 == it.height * 4 }
             .maxByOrNull { it.width } ?: Size(640, 480)
@@ -241,13 +248,38 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 apply((seconds / total * 1e9).toLong(), iso, focus)
             }.build()
             fun shot(req: CaptureRequest, wait: Long): Pair<Image, TotalCaptureResult>? {
-                val results = LinkedBlockingQueue<TotalCaptureResult>()
+                val results = LinkedBlockingQueue<TotalCaptureResult>(2)
                 s.capture(req, object : CameraCaptureSession.CaptureCallback() {
-                    override fun onCaptureCompleted(cs: CameraCaptureSession, r: CaptureRequest, t: TotalCaptureResult) { results.put(t) }
+                    override fun onCaptureCompleted(cs: CameraCaptureSession, r: CaptureRequest, t: TotalCaptureResult) {
+                        results.offer(t)
+                    }
                 }, handler)
-                val image = images.poll(wait, TimeUnit.SECONDS) ?: return null
-                val result = results.poll(10, TimeUnit.SECONDS) ?: run { image.close(); return null }
-                return image to result
+
+                // ImageReader dan CaptureCallback berjalan asinkron. Cocokkan timestamp sensor,
+                // jangan memasangkan metadata dari frame berbeda hanya berdasarkan urutan antrean.
+                val deadline = SystemClock.elapsedRealtime() + TimeUnit.SECONDS.toMillis(wait.coerceAtLeast(1))
+                var image: Image? = null
+                var result: TotalCaptureResult? = null
+                while (!closed && SystemClock.elapsedRealtime() < deadline) {
+                    if (image == null) image = images.poll(200, TimeUnit.MILLISECONDS)
+                    if (result == null) result = results.poll(200, TimeUnit.MILLISECONDS)
+                    val currentImage = image
+                    val currentResult = result
+                    if (currentImage != null && currentResult != null) {
+                        val resultTimestamp = currentResult.get(CaptureResult.SENSOR_TIMESTAMP)
+                        if (resultTimestamp != null && resultTimestamp == currentImage.timestamp) {
+                            return currentImage to currentResult
+                        }
+                        if (resultTimestamp == null || currentImage.timestamp < resultTimestamp) {
+                            currentImage.close()
+                            image = null
+                        } else {
+                            result = null
+                        }
+                    }
+                }
+                image?.close()
+                return null
             }
 
             var direct: Pair<Image, TotalCaptureResult>? = null
@@ -276,6 +308,15 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 image.use {
                     w = it.width
                     h = it.height
+                    val pixelCount = w.toLong() * h.toLong()
+                    val bytesPerPixelBudget = if (raw) 8L else 20L
+                    val memoryBudget = Runtime.getRuntime().maxMemory() * 6L / 10L
+                    require(pixelCount > 0L && pixelCount * bytesPerPixelBudget <= memoryBudget) {
+                        "Resolusi frame melampaui batas memori aman"
+                    }
+                    require(pixelCount <= Int.MAX_VALUE.toLong() / if (raw) 1L else 3L) {
+                        "Dimensi frame terlalu besar untuk diproses"
+                    }
                     val plane = it.planes[0]
                     if (raw) {
                         val acc = sum ?: IntArray(w * h).also { a -> sum = a }
@@ -296,7 +337,11 @@ class CameraController(private val context: Context, lens: Int = 0) {
                     } else {
                         val bytes = ByteArray(plane.buffer.remaining()).also { b -> plane.buffer.get(b) }
                         val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        val acc = sum ?: IntArray(w * h * 3).also { a -> sum = a }
+                            ?: throw IllegalStateException("Frame JPEG tidak dapat didekode")
+                        require(bitmap.width == w && bitmap.height == h) {
+                            "Dimensi JPEG berubah di tengah stacking"
+                        }
+                        val acc = sum ?: IntArray(Math.multiplyExact(w * h, 3)).also { a -> sum = a }
                         val row = IntArray(w)
                         for (y in 0 until h) {
                             bitmap.getPixels(row, 0, w, 0, y, w, 1)
@@ -349,7 +394,8 @@ class CameraController(private val context: Context, lens: Int = 0) {
     private fun saveDng(sum: IntArray, w: Int, h: Int, n: Int, brighten: Boolean, result: TotalCaptureResult): String {
         val black = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)!!
         val white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)!!
-        val out = ByteBuffer.allocateDirect(w * h * 2).order(ByteOrder.nativeOrder())
+        val byteCount = Math.multiplyExact(Math.multiplyExact(w, h), 2)
+        val out = ByteBuffer.allocateDirect(byteCount).order(ByteOrder.nativeOrder())
         for (y in 0 until h) for (x in 0 until w) {
             val i = y * w + x
             val b = black.getOffsetForIndex(x % 2, y % 2)
@@ -426,16 +472,29 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/NyxCamera")
             }
-            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
-            context.contentResolver.openOutputStream(uri)!!.use(write)
-            lastSavedUri = uri
+            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("MediaStore tidak dapat membuat file")
+            try {
+                val output = context.contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("Output penyimpanan tidak tersedia")
+                output.use(write)
+                lastSavedUri = uri
+            } catch (error: Throwable) {
+                try { context.contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                throw error
+            }
         } else {
             val dir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
                 ?: context.filesDir
             if (!dir.exists() && !dir.mkdirs()) throw IllegalStateException("Folder penyimpanan tidak dapat dibuat")
             val file = File(dir, name)
-            file.outputStream().use(write)
-            lastSavedUri = Uri.fromFile(file)
+            try {
+                file.outputStream().use(write)
+                lastSavedUri = Uri.fromFile(file)
+            } catch (error: Throwable) {
+                try { file.delete() } catch (_: Exception) {}
+                throw error
+            }
         }
         return "Tersimpan: $name"
     }
