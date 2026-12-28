@@ -34,6 +34,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -96,6 +98,12 @@ private fun CameraScreen() {
     var tab by remember { mutableStateOf(prefs.getString("tab", "SPEED") ?: "SPEED") }
     var brighten by remember { mutableStateOf(prefs.getBoolean("brighten", true)) }
     var lens by remember { mutableIntStateOf(prefs.getInt("lens", 0).coerceAtLeast(0)) }
+    val holding = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    var timed by remember { mutableStateOf(false) }
+    var running by remember { mutableStateOf(false) }
+    val counts = listOf(10, 20, 30, 50, 100, 200, 300, 600, 0) // 0 = tanpa batas
+    var countIndex by remember { mutableIntStateOf(0) }
+    var interval by remember { mutableIntStateOf(1) }
     var wb by remember { mutableIntStateOf(prefs.getInt("white_balance", 5500).coerceIn(2300, 10000)) }
     val ring = remember { Animatable(0f) }
     var align by remember { mutableStateOf(prefs.getBoolean("star_alignment", true)) }
@@ -221,8 +229,15 @@ private fun CameraScreen() {
                 timer = when (timer) { 0 -> 2; 2 -> 5; 5 -> 10; else -> 0 }
             }
             chip("FORMAT", if (camera?.raw == false) "JPEG" else "RAW", false) { }
+            chip("BURST", if (timed) "ON" else "OFF", timed) { timed = !timed }
         }
 
+        if (timed && !busy) {
+            Text("Jumlah foto", color = textColor, fontSize = 11.sp)
+            Ruler(counts.map { if (it == 0) "∞" else "$it" }, countIndex, true, accent, textColor) { countIndex = it }
+            Text("Jeda antar foto (detik)", color = textColor, fontSize = 11.sp)
+            Ruler((1..60).map { "$it" }, interval - 1, true, accent, textColor) { interval = it + 1 }
+        }
         if (settings) Dialog(
             onDismissRequest = { settings = false },
             properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -339,7 +354,7 @@ private fun CameraScreen() {
                 if (tab == "FOCUS" && current.minFocus > 0f) Ruler(List(41) { if (it == 0) "∞" else "%.2f".format(current.minFocus * it / 40) }, (focus / current.minFocus * 40).roundToInt(), !busy, accent, textColor) { focus = current.minFocus * it / 40 }
 
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    chip("WB", "$wb", tab == "WB") { tab = "WB" }
+                    chip("WB", if (current.exactKelvin) "$wb" else "≈$wb", tab == "WB") { tab = "WB" }
                     chip("SPEED", if (current.manual) label(speeds[speed]) else "AUTO", tab == "SPEED") { tab = "SPEED" }
                     chip("ISO", if (current.manual) "${iso.toInt()}" else "AUTO", tab == "ISO") { tab = "ISO" }
                     chip("FOCUS", if (current.minFocus == 0f) "TETAP" else if (focus == 0f) "∞" else "%.1f".format(focus), tab == "FOCUS") { tab = "FOCUS" }
@@ -352,23 +367,8 @@ private fun CameraScreen() {
                     color = textColor, fontSize = 11.sp
                 )
 
-                // Rana selalu tepat di tengah layar; thumbnail ditumpangkan di sebelah kanannya.
-                Box(
-                    Modifier.fillMaxWidth().height(94.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Box(
-                        Modifier.size(90.dp).align(Alignment.Center),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Canvas(Modifier.fillMaxSize()) {
-                            drawArc(accent, -90f, 360f * ring.value, false,
-                                style = androidx.compose.ui.graphics.drawscope.Stroke(5.dp.toPx()))
-                        }
-                        Box(
-                            Modifier.size(72.dp).border(4.dp, textColor, CircleShape).padding(8.dp)
-                                .background(if (busy) Color.Gray else accent, CircleShape)
-                                .clickable(enabled = !busy && status != "Menyiapkan…") {
+                val shoot by rememberUpdatedState<() -> Unit>({
+                    if (!busy && status != "Menyiapkan…") {
                                     busy = true
                                     current.align = align
                                     scope.launch {
@@ -414,19 +414,79 @@ private fun CameraScreen() {
                                         }
                                     }
                                 }
+                })
+                // Burst berwaktu: tiap foto memakai pengaturan Pro yang sedang dipilih.
+                val startBurst by rememberUpdatedState<() -> Unit>({
+                    if (!busy && status != "Menyiapkan…") {
+                        busy = true
+                        running = true
+                        holding.set(true)
+                        current.align = align
+                        val total = counts[countIndex]
+                        scope.launch {
+                            try {
+                                for (seconds in timer downTo 1) {
+                                    if (!holding.get()) break
+                                    status = "Timer $seconds"
+                                    delay(1000)
+                                }
+                                var done = 0
+                                while (holding.get() && camera === current && (total == 0 || done < total)) {
+                                    val start = System.currentTimeMillis()
+                                    status = "Foto ${done + 1}/${if (total == 0) "∞" else "$total"} • ketuk rana untuk berhenti"
+                                    val result = withContext(Dispatchers.IO) {
+                                        current.capture(speeds[speed], iso.toInt(), focus, brighten) { _, _ -> }
+                                    }
+                                    if (result.startsWith("Gagal")) { status = "$result (setelah $done foto)"; return@launch }
+                                    done++
+                                    current.lastSavedUri?.let { lastPhotoUri = it; prefs.edit().putString("last_saved_uri", it.toString()).apply() }
+                                    current.thumbnail?.let { lastPhoto = it.copy(Bitmap.Config.ARGB_8888, false) }
+                                    // Jeda dihitung dari awal foto sebelumnya.
+                                    while (holding.get() && (total == 0 || done < total) && System.currentTimeMillis() - start < interval * 1000L) delay(100)
+                                }
+                                status = "Burst selesai: $done foto"
+                            } finally {
+                                running = false
+                                busy = false
+                            }
+                        }
+                    }
+                })
+
+                // Rana selalu tepat di tengah layar; thumbnail ditumpangkan di sebelah kanannya.
+                Box(
+                    Modifier.fillMaxWidth().height(94.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        Modifier.size(90.dp).align(Alignment.Center),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Canvas(Modifier.fillMaxSize()) {
+                            drawArc(accent, -90f, 360f * ring.value, false,
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(5.dp.toPx()))
+                        }
+                        Box(
+                            Modifier.size(72.dp).border(4.dp, textColor, CircleShape).padding(8.dp)
+                                .background(if (busy) Color.Gray else accent, CircleShape)
+                                .pointerInput(Unit) {
+                                    detectTapGestures(
+                                                                                onTap = { if (running) holding.set(false) else if (timed) startBurst() else shoot() }
+                                    )
+                                }
                         )
                     }
 
                     lastPhoto?.let { photo ->
                     Box(
-                        Modifier.align(Alignment.Center).offset(x = 78.dp)
-                            .size(width = 54.dp, height = 68.dp)
+                        Modifier.align(Alignment.CenterStart).padding(start = 20.dp)
+                            .size(56.dp)
                             .border(
                                 if (lastPhoto != null) 2.dp else 0.dp,
                                 if (lastPhoto != null) accent else Color.Transparent,
-                                RoundedCornerShape(8.dp)
+                                CircleShape
                             )
-                            .clip(RoundedCornerShape(7.dp))
+                            .clip(CircleShape)
                             .background(Color(0xCC12141B))
                     ) {
                             Image(
