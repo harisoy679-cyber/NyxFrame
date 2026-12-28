@@ -276,7 +276,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
     }
 
     /** Burst cepat hanya bila satu eksposur cukup, tanpa stacking. */
-    fun canSnap(seconds: Double) = !manual || seconds <= maxExposure
+    fun canSnap(seconds: Double) = !manual || seconds <= minOf(maxExposure, 30.0)
 
     /** Satu foto dengan pengaturan Pro: DNG bila HP mendukung RAW. Live view tetap berjalan. */
     fun snap(seconds: Double, iso: Int, focus: Float): String {
@@ -302,7 +302,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 if (stamp == null || image.timestamp == stamp) break
                 image.close()
             }
-            image.use { if (raw) saveSingleDng(it, result) else saveSingleJpeg(it) }
+            image.use { if (raw) saveSingleDng(it, result, seconds, iso) else saveSingleJpeg(it) }
         } catch (e: Throwable) {
             "Gagal: ${e.message}"
         }
@@ -365,7 +365,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
         return indices
     }
 
-    private fun saveSingleDng(image: Image, result: TotalCaptureResult): String {
+    private fun saveSingleDng(image: Image, result: TotalCaptureResult, seconds: Double, iso: Int): String {
         val rotation = when (chars.get(CameraCharacteristics.SENSOR_ORIENTATION)) {
             90 -> ExifInterface.ORIENTATION_ROTATE_90
             180 -> ExifInterface.ORIENTATION_ROTATE_180
@@ -378,8 +378,15 @@ class CameraController(private val context: Context, lens: Int = 0) {
         val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)!!
         val black = FloatArray(4) { pattern.getOffsetForIndex(it % 2, it / 2).toFloat() }
         val white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)!!
-        fun rawAt(x: Int, y: Int): Int =
+        fun sensorRawAt(x: Int, y: Int): Int =
             data.getShort(y * plane.rowStride + x * plane.pixelStride).toInt() and 0xffff
+        val darkFrame = loadDarkFrame(seconds, iso, image.width, image.height)
+        fun rawAt(x: Int, y: Int): Int {
+            val rawValue = sensorRawAt(x, y)
+            val dark = darkFrame?.get(y * image.width + x)?.toInt()?.and(0xffff) ?: return rawValue
+            val blackLevel = black[(y and 1) * 2 + (x and 1)].toInt()
+            return (rawValue - (dark - blackLevel).coerceAtLeast(0)).coerceAtLeast(blackLevel)
+        }
         val hotPixels = hotPixelIndices(image.width, image.height, result, ::rawAt) { x, y ->
             black[(y and 1) * 2 + (x and 1)].toInt()
         }
