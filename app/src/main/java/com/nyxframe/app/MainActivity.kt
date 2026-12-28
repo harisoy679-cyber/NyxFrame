@@ -125,6 +125,28 @@ private fun CameraScreen() {
     var busy by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
+    // Perbarui layar setelah penyimpanan di latar belakang selesai.
+    SideEffect {
+        val saving = camera
+        saving?.onSaved = { message ->
+            Handler(Looper.getMainLooper()).post {
+                if (!busy) status = message
+                saving.lastSavedUri?.let { uri ->
+                    lastPhotoUri = uri
+                    prefs.edit().putString("last_saved_uri", uri.toString()).apply()
+                }
+                saving.thumbnail?.let { source ->
+                    val small = source.copy(Bitmap.Config.ARGB_8888, false)
+                    lastPhoto = small
+                    scope.launch(Dispatchers.IO) {
+                        java.io.File(context.filesDir, "last_photo_preview.jpg").outputStream().use {
+                            small.compress(Bitmap.CompressFormat.JPEG, 88, it)
+                        }
+                    }
+                }
+            }
+        }
+    }
     val accent = if (red) Color(0xFFFF3B30) else Color(0xFFFFC627)
     val textColor = if (red) Color(0xFFB0261E) else Color(0xFFEDEAE3)
     val panel = Color(0xFF12141B)
