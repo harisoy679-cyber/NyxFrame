@@ -323,6 +323,21 @@ private fun CameraScreen() {
                     timer = when (timer) { 0 -> 2; 2 -> 5; 5 -> 10; else -> 0 }
                 }
                 item("Mode stacking", "Terang menjumlahkan cahaya, Bersih mengurangi noise", if (brighten) "TERANG" else "BERSIH") { brighten = !brighten }
+                camera?.takeIf { it.raw && it.manual }?.let { current ->
+                    item("Kalibrasi dark frame", "Tutup lensa sepenuhnya; gunakan ISO dan shutter yang sama", "AMBIL") {
+                        if (!busy) {
+                            busy = true
+                            scope.launch {
+                                status = "Tutup lensa sepenuhnya • mengambil dark frame"
+                                val message = withContext(Dispatchers.IO) {
+                                    current.captureDarkFrame(speeds[speed], iso.toInt(), focus)
+                                }
+                                status = message
+                                busy = false
+                            }
+                        }
+                    }
+                }
                 item("Kunci bintang", "Menyelaraskan bintang antar-frame (khusus RAW)", onOff(align)) { align = !align }
 
                 section("TAMPILAN")
