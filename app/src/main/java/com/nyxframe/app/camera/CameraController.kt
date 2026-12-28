@@ -235,18 +235,59 @@ class CameraController(private val context: Context, lens: Int = 0) {
         }
     }
 
-    /** Sensor-reported defective pixels, mapped from the sensor pixel array to this RAW frame. */
-    private fun hotPixelIndices(width: Int, height: Int, result: TotalCaptureResult): Set<Int> {
-        val points = result.get(CaptureResult.STATISTICS_HOT_PIXEL_MAP) ?: return emptySet()
-        if (points.isEmpty()) return emptySet()
-        val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE) ?: return emptySet()
-        if (sensorSize.width <= 0 || sensorSize.height <= 0) return emptySet()
-        val indices = HashSet<Int>(points.size * 2)
-        for (point in points) {
-            val x = (point.x.toLong() * width / sensorSize.width).toInt()
-            val y = (point.y.toLong() * height / sensorSize.height).toInt()
-            if (x in 2 until width - 2 && y in 2 until height - 2)
-                indices.add(y * width + x)
+    /**
+     * Gabungkan peta cacat dari sensor dengan deteksi outlier spasial pada RAW.
+     * Pembanding selalu memakai sampel CFA/Bayer sewarna (jarak 2 piksel), bukan
+     * piksel RGB hasil demosaic. Kandidat yang memiliki dukungan terang di sekitar
+     * langsung dilindungi agar detail/bintang tidak mudah dianggap hot pixel.
+     */
+    private fun hotPixelIndices(
+        width: Int,
+        height: Int,
+        result: TotalCaptureResult,
+        pixelAt: (Int, Int) -> Int,
+        blackAt: (Int, Int) -> Int
+    ): Set<Int> {
+        val indices = HashSet<Int>()
+        val points = result.get(CaptureResult.STATISTICS_HOT_PIXEL_MAP)
+        val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+        if (points != null && sensorSize != null && sensorSize.width > 0 && sensorSize.height > 0) {
+            for (point in points) {
+                val x = (point.x.toLong() * width / sensorSize.width).toInt()
+                val y = (point.y.toLong() * height / sensorSize.height).toInt()
+                if (x in 2 until width - 2 && y in 2 until height - 2)
+                    indices.add(y * width + x)
+            }
+        }
+
+        if (width < 5 || height < 5) return indices
+        val neighbors = IntArray(8)
+        for (y in 2 until height - 2) {
+            for (x in 2 until width - 2) {
+                val center = pixelAt(x, y)
+                var k = 0
+                for (dy in -2..2 step 2) for (dx in -2..2 step 2) {
+                    if (dx != 0 || dy != 0) neighbors[k++] = pixelAt(x + dx, y + dy)
+                }
+                neighbors.sort()
+                val median = (neighbors[3] + neighbors[4]) / 2
+                val peak = neighbors[7]
+                val black = blackAt(x, y)
+                val threshold = maxOf(72, (8.0 * kotlin.math.sqrt((median - black).coerceAtLeast(1).toDouble())).toInt())
+                if (center - median <= threshold || center - peak <= threshold / 2) continue
+
+                // Hindari mengganti inti detail/bintang yang punya dukungan pada
+                // piksel CFA tetangga. Pemeriksaan ini sengaja konservatif.
+                var supported = false
+                for (dy in -1..1) for (dx in -1..1) {
+                    if (dx == 0 && dy == 0) continue
+                    if (pixelAt(x + dx, y + dy) - blackAt(x + dx, y + dy) > threshold * 0.4) {
+                        supported = true
+                        break
+                    }
+                }
+                if (!supported) indices.add(y * width + x)
+            }
         }
         return indices
     }
@@ -264,9 +305,11 @@ class CameraController(private val context: Context, lens: Int = 0) {
         val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)!!
         val black = FloatArray(4) { pattern.getOffsetForIndex(it % 2, it / 2).toFloat() }
         val white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)!!
-        val hotPixels = hotPixelIndices(image.width, image.height, result)
         fun rawAt(x: Int, y: Int): Int =
             data.getShort(y * plane.rowStride + x * plane.pixelStride).toInt() and 0xffff
+        val hotPixels = hotPixelIndices(image.width, image.height, result, ::rawAt) { x, y ->
+            black[(y and 1) * 2 + (x and 1)].toInt()
+        }
         fun corrected(i: Int): Int {
             val x = i % image.width
             val y = i / image.width
@@ -569,11 +612,13 @@ class CameraController(private val context: Context, lens: Int = 0) {
         val black = FloatArray(4) { dynamic?.get(it) ?: pattern.getOffsetForIndex(it % 2, it / 2).toFloat() }
         val white = result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)
             ?: chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)!!
-        val hotPixels = hotPixelIndices(w, h, result)
         fun baseValue(i: Int): Int {
             val v = if (brighten) sum[i] - Math.round(black[(i / w % 2) * 2 + i % w % 2] * (n - 1))
                 else (sum[i] + n / 2) / n
             return v.coerceIn(0, white)
+        }
+        val hotPixels = hotPixelIndices(w, h, result, { x, y -> baseValue(y * w + x) }) { x, y ->
+            black[(y and 1) * 2 + (x and 1)].toInt()
         }
         fun value(i: Int): Int {
             val x = i % w
