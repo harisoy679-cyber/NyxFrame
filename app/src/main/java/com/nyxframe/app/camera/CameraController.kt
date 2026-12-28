@@ -79,7 +79,9 @@ class CameraController(private val context: Context, lens: Int = 0) {
     @Volatile private var closed = false
     private val images = LinkedBlockingQueue<Image>()
 
-    fun frames(seconds: Double) = if (manual) ceil(seconds / maxExposure - 1e-6).toInt().coerceIn(1, 450) else 16
+    private var rejected = Double.MAX_VALUE
+
+    fun frames(seconds: Double) = if (manual) ceil(seconds / maxExposure - 1e-6).toInt().coerceIn(1, 600) else 16
 
     private var jpegReader: ImageReader? = null
     private val jpegs = LinkedBlockingQueue<Image>()
@@ -118,6 +120,15 @@ class CameraController(private val context: Context, lens: Int = 0) {
             }, handler)
         }
         reader = createReader(size)
+        if (raw) {
+            // Output JPEG terpisah untuk burst cepat.
+            val jpeg = map.getOutputSizes(ImageFormat.JPEG).maxByOrNull { it.width.toLong() * it.height }!!
+            jpegReader = ImageReader.newInstance(jpeg.width, jpeg.height, ImageFormat.JPEG, 3).apply {
+                setOnImageAvailableListener({ r ->
+                    try { r.acquireNextImage()?.let { if (closed || !jpegs.offer(it)) it.close() } } catch (_: IllegalStateException) {}
+                }, handler)
+            }
+        }
         manager.openCamera(id, object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
                 if (closed) {
@@ -198,6 +209,36 @@ class CameraController(private val context: Context, lens: Int = 0) {
         }
     }
 
+    private fun jpegTarget() = jpegReader ?: if (!raw) reader else null
+
+    /** Burst cepat hanya bila satu eksposur cukup, tanpa stacking. */
+    fun canSnap(seconds: Double) = jpegTarget() != null && (!manual || seconds <= maxExposure)
+
+    /** Satu JPEG dengan pengaturan Pro; live view tetap berjalan. */
+    fun snap(seconds: Double, iso: Int, focus: Float): String {
+        val s = session ?: return "Gagal: kamera belum siap"
+        val target = jpegTarget() ?: return "Gagal: burst tidak didukung"
+        val queue = if (raw) jpegs else images
+        return try {
+            while (true) (queue.poll() ?: break).close()
+            val request = device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(target.surface)
+                apply((seconds * 1e9).toLong(), iso, focus)
+                set(CaptureRequest.JPEG_ORIENTATION, chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
+            }.build()
+            s.capture(request, null, handler)
+            val image = queue.poll((maxExposure * 2 + 5).toLong(), TimeUnit.SECONDS)
+                ?: throw IllegalStateException("foto tidak diterima")
+            val bytes = image.use { val b = it.planes[0].buffer; ByteArray(b.remaining()).also { out -> b.get(out) } }
+            val saved = save("jpg", "image/jpeg") { it.write(bytes) }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = 8 })
+                ?.let { thumbnail = rotateThumbnail(it) }
+            saved
+        } catch (e: Exception) {
+            "Gagal: ${e.message}"
+        }
+    }
+
     /** Gain putih untuk suhu tertentu, dari kalibrasi warna sensor (metode DNG). Null bila tidak tersedia. */
     private fun sensorGains(k: Int): Pair<Float, Float>? {
         val first = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1) ?: return null
@@ -267,7 +308,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
         try {
             val b = device?.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW) ?: return
             b.addTarget(preview!!)
-            b.apply((minOf(seconds, 0.1) * 1e9).toLong(), iso, focus)
+            b.apply(100_000_000L, iso, focus)
             if (manual) {
                 val sensor = minOf(12000, maxIso)
                 if (android.os.Build.VERSION.SDK_INT >= 24) chars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)?.let {
@@ -328,19 +369,33 @@ class CameraController(private val context: Context, lens: Int = 0) {
             }
 
             var direct: Pair<Image, TotalCaptureResult>? = null
-            if (force && manual && total > 1) {
-                val ns = (seconds * 1e9).toLong()
+            var active = request
+            var wait = (maxExposure * 2 + 10).toLong()
+            var sumLight = brighten
+            // Di atas 30 detik dibagi menjadi potongan maks. 30 detik (45 = 2x22,5; 60 = 2x30).
+            val parts = kotlin.math.ceil(seconds / 30.0).toInt().coerceAtLeast(1)
+            val chunk = seconds / parts
+            if (force && manual && (total > 1 || parts > 1) && chunk < rejected) {
+                val ns = (chunk * 1e9).toLong()
+                val start = SystemClock.elapsedRealtime()
                 try {
                     val long = device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                         addTarget(reader!!.surface)
                         apply(ns, iso, focus, false)
                     }.build()
-                    direct = shot(long, (seconds * 3 + 10).toLong())
+                    direct = shot(long, (chunk * 3 + 10).toLong())
+                    active = long
                 } catch (_: Exception) {}
-                // Simpan satu eksposur hanya jika sensor benar-benar melaporkan durasi yang diminta.
+                // Sensor harus melaporkan durasi yang diminta DAN waktu nyata harus cukup.
                 val actual = direct?.second?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
-                if (actual >= ns * 9 / 10) total = 1
-                else {
+                if (actual >= ns * 9 / 10 && SystemClock.elapsedRealtime() - start >= chunk * 900) {
+                    total = parts
+                    wait = (chunk * 3 + 10).toLong()
+                    // Potongan harus dijumlahkan agar terangnya setara durasi penuh.
+                    if (parts > 1) sumLight = true
+                } else {
+                    rejected = chunk
+                    active = request
                     direct?.first?.close()
                     direct = null
                     s.abortCaptures()
@@ -348,8 +403,12 @@ class CameraController(private val context: Context, lens: Int = 0) {
                     while (true) (images.poll() ?: break).close()
                 }
             }
+            var exposed = 0L
             for (n in 1..total) {
-                val (image, result) = direct ?: shot(request, (maxExposure * 2 + 10).toLong()) ?: throw IllegalStateException("frame $n tidak diterima")
+                val first = direct
+                direct = null
+                val (image, result) = first ?: shot(active, wait) ?: throw IllegalStateException("frame $n tidak diterima")
+                exposed += result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
                 image.use {
                     w = it.width
                     h = it.height
@@ -386,9 +445,9 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 last = result
                 onProgress(n, total)
             }
-            val saved = if (raw) saveDng(sum!!, w, h, total, brighten, last!!) else saveJpeg(sum!!, w, h, total, brighten)
-            val sensor = (last!!.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L) / 1e9
-            return saved + " %.1f MP".format(w * h / 1e6) + (if (total == 1) " (1 eksposur" else " (stacking $total") + ", SENSOR ${"%.2f".format(sensor)}s)"
+            val saved = if (raw) saveDng(sum!!, w, h, total, sumLight, last!!) else saveJpeg(sum!!, w, h, total, sumLight)
+            // Laporkan jumlah waktu eksposur yang benar-benar dikembalikan sensor.
+            return saved + " %.1f MP".format(w * h / 1e6) + " (${total} frame, total sensor ${"%.1f".format(exposed / 1e9)}s dari ${"%.1f".format(seconds)}s)"
         } catch (e: Throwable) {
             try { s.abortCaptures() } catch (_: Exception) {}
             while (true) (images.poll() ?: break).close()
