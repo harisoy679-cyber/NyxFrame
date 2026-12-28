@@ -500,7 +500,8 @@ class CameraController(private val context: Context, lens: Int = 0) {
         var darkFrame: ShortArray? = null
         try {
             s.stopRepeating()
-            System.gc()
+            // Hindari System.gc() paksa: jeda GC penuh dapat terjadi tepat sebelum
+            // eksposur panjang dan tidak membebaskan buffer yang masih direferensikan.
             while (true) (images.poll() ?: break).close()
             val request = device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(reader!!.surface)
@@ -585,20 +586,54 @@ class CameraController(private val context: Context, lens: Int = 0) {
                             val partsForDark = kotlin.math.ceil(seconds / 30.0).toInt().coerceAtLeast(1)
                             darkFrame = loadDarkFrame(seconds / partsForDark, iso, w, h)
                         }
+                        val darkValues = darkFrame
+                        val blackPattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+                        val black00 = blackPattern?.getOffsetForIndex(0, 0)?.toInt() ?: 0
+                        val black10 = blackPattern?.getOffsetForIndex(1, 0)?.toInt() ?: 0
+                        val black01 = blackPattern?.getOffsetForIndex(0, 1)?.toInt() ?: 0
+                        val black11 = blackPattern?.getOffsetForIndex(1, 1)?.toInt() ?: 0
                         fun px(x: Int, y: Int): Int {
                             val offset = base + y * rowStride + x * pixelStride
                             require(offset >= base && offset + 1 < data.limit()) { "Buffer RAW tidak lengkap" }
-                            val index = y * w + x
                             val rawValue = data.getShort(offset).toInt() and 0xffff
-                            val dark = darkFrame?.get(index)?.toInt()?.and(0xffff) ?: return rawValue
-                            val blackLevel = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
-                                ?.getOffsetForIndex(x % 2, y % 2)?.toInt() ?: 0
+                            val dark = darkValues?.get(y * w + x)?.toInt()?.and(0xffff) ?: return rawValue
+                            val blackLevel = when {
+                                (y and 1) == 0 && (x and 1) == 0 -> black00
+                                (y and 1) == 0 -> black10
+                                (x and 1) == 0 -> black01
+                                else -> black11
+                            }
                             return (rawValue - (dark - blackLevel).coerceAtLeast(0)).coerceAtLeast(blackLevel)
                         }
                         if (align) { if (n == 1) stars = findStars(w, h, ::px) else track(w, h, ::px) }
+
+                        // Jalur merge utama dibuat inline agar tidak memanggil fungsi px()
+                        // dan CameraCharacteristics untuk setiap sampel RAW (jutaan kali).
+                        val maxOffset = data.limit() - 2
                         for (y in 0 until h) {
-                            val sy = if (y + dy in 0 until h) y + dy else y
-                            for (x in 0 until w) acc[y * w + x] += px(if (x + dx in 0 until w) x + dx else x, sy)
+                            val sourceY = if (y + dy in 0 until h) y + dy else y
+                            val sourceRow = base + sourceY * rowStride
+                            val targetRow = y * w
+                            for (x in 0 until w) {
+                                val sourceX = if (x + dx in 0 until w) x + dx else x
+                                val offset = sourceRow + sourceX * pixelStride
+                                if (offset < base || offset > maxOffset)
+                                    throw IllegalStateException("Buffer RAW tidak lengkap")
+                                val rawValue = data.getShort(offset).toInt() and 0xffff
+                                val index = sourceY * w + sourceX
+                                val dark = darkValues?.get(index)
+                                val value = if (dark == null) rawValue else {
+                                    val blackLevel = when {
+                                        (sourceY and 1) == 0 && (sourceX and 1) == 0 -> black00
+                                        (sourceY and 1) == 0 -> black10
+                                        (sourceX and 1) == 0 -> black01
+                                        else -> black11
+                                    }
+                                    (rawValue - ((dark.toInt() and 0xffff) - blackLevel).coerceAtLeast(0))
+                                        .coerceAtLeast(blackLevel)
+                                }
+                                acc[targetRow + x] += value
+                            }
                         }
                     } else {
                         val bytes = ByteArray(plane.buffer.remaining()).also { b -> plane.buffer.get(b) }
