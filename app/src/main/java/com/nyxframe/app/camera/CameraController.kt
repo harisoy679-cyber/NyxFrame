@@ -202,6 +202,79 @@ class CameraController(private val context: Context, lens: Int = 0) {
         }
     }
 
+    /**
+     * Ambil dark frame RAW dengan lensa tertutup. Disimpan sebagai sampel sensor
+     * packed 16-bit untuk eksposur per-segmen (maksimum 30 detik), ISO, dan lensa ini.
+     */
+    fun captureDarkFrame(seconds: Double, iso: Int, focus: Float): String {
+        if (!raw || !manual) return "Dark frame memerlukan kamera RAW dan kontrol manual"
+        val s = session ?: return "Kamera belum siap"
+        val output = reader ?: return "Kamera RAW belum siap"
+        val parts = kotlin.math.ceil(seconds / 30.0).toInt().coerceAtLeast(1)
+        val segmentSeconds = seconds / parts
+        val exposureNs = (segmentSeconds * 1e9).toLong().coerceIn(expRange!!.lower, expRange.upper)
+        val actualIso = iso.coerceIn(minIso, maxIso)
+        return try {
+            s.stopRepeating()
+            while (true) (images.poll() ?: break).close()
+            val request = device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(output.surface)
+                apply(exposureNs, actualIso, focus, false)
+            }.build()
+            val results = LinkedBlockingQueue<TotalCaptureResult>()
+            s.capture(request, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(cs: CameraCaptureSession, r: CaptureRequest, t: TotalCaptureResult) { results.put(t) }
+            }, handler)
+            val wait = (segmentSeconds * 2 + 10).toLong()
+            val result = results.poll(wait, TimeUnit.SECONDS)
+                ?: throw IllegalStateException("Metadata dark frame tidak diterima")
+            val stamp = result.get(CaptureResult.SENSOR_TIMESTAMP)
+            var image: Image
+            while (true) {
+                image = images.poll(wait, TimeUnit.SECONDS)
+                    ?: throw IllegalStateException("Dark frame tidak diterima")
+                if (stamp == null || image.timestamp == stamp) break
+                image.close()
+            }
+            image.use {
+                val plane = it.planes[0]
+                val data = plane.buffer.duplicate().order(ByteOrder.nativeOrder())
+                val path = darkFrameFile(segmentSeconds, actualIso, it.width, it.height)
+                val temp = File(path.parentFile, path.name + ".tmp")
+                java.io.DataOutputStream(temp.outputStream().buffered()).use { out ->
+                    for (y in 0 until it.height) for (x in 0 until it.width) {
+                        val offset = data.position() + y * plane.rowStride + x * plane.pixelStride
+                        out.writeShort(data.getShort(offset).toInt() and 0xffff)
+                    }
+                }
+                if (path.exists()) path.delete()
+                if (!temp.renameTo(path)) throw IllegalStateException("Dark frame gagal disimpan")
+                "Kalibrasi dark frame tersimpan • $segmentSeconds detik • ISO $actualIso"
+            }
+        } catch (e: Throwable) {
+            try { s.abortCaptures() } catch (_: Exception) {}
+            "Gagal mengambil dark frame: ${e.message}"
+        }
+    }
+
+    private fun darkFrameFile(seconds: Double, iso: Int, width: Int, height: Int): File {
+        val key = "${id}_${width}x${height}_${iso}_${(seconds * 1e9).toLong()}"
+            .replace(Regex("[^A-Za-z0-9_.-]"), "_")
+        return File(context.filesDir, "darkframe_$key.raw")
+    }
+
+    private fun loadDarkFrame(seconds: Double, iso: Int, width: Int, height: Int): ShortArray? {
+        val file = darkFrameFile(seconds, iso, width, height)
+        if (!file.isFile || file.length() != width.toLong() * height * 2L) return null
+        return try {
+            val values = ShortArray(width * height)
+            java.io.DataInputStream(file.inputStream().buffered()).use { input ->
+                for (i in values.indices) values[i] = input.readUnsignedShort().toShort()
+            }
+            values
+        } catch (_: Exception) { null }
+    }
+
     /** Burst cepat hanya bila satu eksposur cukup, tanpa stacking. */
     fun canSnap(seconds: Double) = !manual || seconds <= maxExposure
 
@@ -456,6 +529,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
         var w = 0
         var h = 0
         var last: TotalCaptureResult? = null
+        var darkFrame: ShortArray? = null
         try {
             s.stopRepeating()
             System.gc()
@@ -534,15 +608,24 @@ class CameraController(private val context: Context, lens: Int = 0) {
                     h = it.height
                     val plane = it.planes[0]
                     if (raw) {
-                        val acc = sum ?: newBuffer(w.toLong() * h, 0L).also { a -> sum = a }
+                        val acc = sum ?: newBuffer(w.toLong() * h, (darkFrame?.size?.toLong() ?: 0L) * 2L).also { a -> sum = a }
                         val data = plane.buffer.duplicate().order(ByteOrder.nativeOrder())
                         val base = data.position()
                         val rowStride = plane.rowStride
                         val pixelStride = plane.pixelStride
+                        if (darkFrame == null) {
+                            val partsForDark = kotlin.math.ceil(seconds / 30.0).toInt().coerceAtLeast(1)
+                            darkFrame = loadDarkFrame(seconds / partsForDark, iso, w, h)
+                        }
                         fun px(x: Int, y: Int): Int {
                             val offset = base + y * rowStride + x * pixelStride
                             require(offset >= base && offset + 1 < data.limit()) { "Buffer RAW tidak lengkap" }
-                            return data.getShort(offset).toInt() and 0xffff
+                            val index = y * w + x
+                            val rawValue = data.getShort(offset).toInt() and 0xffff
+                            val dark = darkFrame?.get(index)?.toInt()?.and(0xffff) ?: return rawValue
+                            val blackLevel = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+                                ?.getOffsetForIndex(x % 2, y % 2)?.toInt() ?: 0
+                            return (rawValue - (dark - blackLevel).coerceAtLeast(0)).coerceAtLeast(blackLevel)
                         }
                         if (align) { if (n == 1) stars = findStars(w, h, ::px) else track(w, h, ::px) }
                         for (y in 0 until h) {
