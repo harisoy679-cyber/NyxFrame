@@ -118,6 +118,9 @@ private fun CameraScreen() {
     var timer by remember { mutableIntStateOf(prefs.getInt("timer_seconds", 2).let { if (it in listOf(0, 2, 5, 10)) it else 2 }) }
     var settings by remember { mutableStateOf(false) }
     var showHistogram by remember { mutableStateOf(prefs.getBoolean("histogram", true)) }
+    var starAssist by remember { mutableStateOf(prefs.getBoolean("star_focus_assist", false)) }
+    var starPoints by remember { mutableStateOf(emptyList<Pair<Float, Float>>()) }
+    var focusSharpness by remember { mutableIntStateOf(0) }
     var red by remember { mutableStateOf(prefs.getBoolean("night_mode", false)) }
     var busy by remember { mutableStateOf(false) }
 
@@ -132,7 +135,8 @@ private fun CameraScreen() {
             .putString("tab", tab).putBoolean("brighten", brighten).putInt("lens", lens)
             .putInt("white_balance", wb).putBoolean("star_alignment", align)
             .putBoolean("grid", grid).putInt("timer_seconds", timer)
-            .putBoolean("night_mode", red).putBoolean("histogram", showHistogram).apply()
+            .putBoolean("night_mode", red).putBoolean("histogram", showHistogram)
+            .putBoolean("star_focus_assist", starAssist).apply()
     }
 
     LaunchedEffect(Unit) {
@@ -142,21 +146,55 @@ private fun CameraScreen() {
         if (restored != null) lastPhoto = restored
     }
 
-    LaunchedEffect(texture) {
+    LaunchedEffect(texture, starAssist) {
         while (true) {
-            texture?.takeIf { it.isAvailable }?.getBitmap(64, 48)?.let { bitmap ->
+            texture?.takeIf { it.isAvailable }?.getBitmap(160, 120)?.let { bitmap ->
                 val bins = IntArray(32)
-                for (y in 0 until 48) for (x in 0 until 64) {
+                val lum = IntArray(160 * 120)
+                var total = 0L
+                var totalSq = 0L
+                for (y in 0 until 120) for (x in 0 until 160) {
                     val color = bitmap.getPixel(x, y)
-                    val bin = ((android.graphics.Color.red(color) * 3 +
+                    val value = (android.graphics.Color.red(color) * 3 +
                         android.graphics.Color.green(color) * 6 +
-                        android.graphics.Color.blue(color)) / 80).coerceIn(0, 31)
+                        android.graphics.Color.blue(color)) / 10
+                    lum[y * 160 + x] = value
+                    total += value
+                    totalSq += value.toLong() * value
+                    val bin = (value / 8).coerceIn(0, 31)
                     bins[bin]++
+                }
+                if (starAssist) {
+                    var edge = 0L
+                    var samples = 0
+                    for (y in 1 until 119 step 2) for (x in 1 until 159 step 2) {
+                        val i = y * 160 + x
+                        edge += kotlin.math.abs(4 * lum[i] - lum[i - 1] - lum[i + 1] - lum[i - 160] - lum[i + 160])
+                        samples++
+                    }
+                    focusSharpness = (edge / samples).toInt()
+                    val mean = total.toDouble() / lum.size
+                    val variance = (totalSq.toDouble() / lum.size - mean * mean).coerceAtLeast(0.0)
+                    val threshold = (mean + kotlin.math.sqrt(variance) * 2.2).coerceAtLeast(18.0)
+                    val points = ArrayList<Pair<Float, Float>>()
+                    for (y in 2 until 118 step 2) for (x in 2 until 158 step 2) {
+                        val v = lum[y * 160 + x]
+                        if (v < threshold) continue
+                        var peak = true
+                        for (oy in -1..1) for (ox in -1..1) {
+                            if (ox != 0 || oy != 0) if (lum[(y + oy) * 160 + x + ox] > v) peak = false
+                        }
+                        if (peak) points.add(x / 160f to y / 120f)
+                    }
+                    starPoints = points.take(36)
+                } else {
+                    starPoints = emptyList()
+                    focusSharpness = 0
                 }
                 bitmap.recycle()
                 histogram = bins
             }
-            delay(500)
+            delay(if (starAssist) 250 else 500)
         }
     }
 
@@ -290,6 +328,7 @@ private fun CameraScreen() {
                 section("TAMPILAN")
                 item("Grid 3×3", "Garis bantu komposisi", onOff(grid)) { grid = !grid }
                 item("Histogram", "Sebaran terang gelap dari live view", onOff(showHistogram)) { showHistogram = !showHistogram }
+                item("Bantuan fokus bintang", "Tandai titik cahaya dan ukur ketajaman live view", onOff(starAssist)) { starAssist = !starAssist }
                 item("Mode malam", "Warna merah agar mata tetap beradaptasi gelap", onOff(red)) { red = !red }
 
                 section("KAMERA")
@@ -343,7 +382,18 @@ private fun CameraScreen() {
                         drawLine(lineColor, Offset(size.width * i / 3, 0f), Offset(size.width * i / 3, size.height))
                         drawLine(lineColor, Offset(0f, size.height * i / 3), Offset(size.width, size.height * i / 3))
                     }
+                    if (starAssist) starPoints.forEach { (x, y) ->
+                        val point = Offset(size.width * x, size.height * y)
+                        drawCircle(accent, radius = 5.dp.toPx(), center = point)
+                        drawCircle(Color.White.copy(alpha = 0.9f), radius = 8.dp.toPx(), center = point, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.dp.toPx()))
+                    }
                 }
+                if (starAssist) Text(
+                    "STAR FOCUS  •  KETAJAMAN $focusSharpness",
+                    color = accent, fontSize = 10.sp,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(10.dp)
+                        .background(Color(0xCC000000), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 5.dp)
+                )
                 if (running) Text(burstCounter, color = accent, fontSize = 30.sp,
             modifier = Modifier.align(Alignment.TopStart).padding(12.dp).background(Color(0x99000000), RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 4.dp))
         if (showHistogram) Canvas(Modifier.align(Alignment.TopEnd).padding(12.dp).size(96.dp, 40.dp).background(Color(0x88000000))) {
@@ -371,6 +421,7 @@ private fun CameraScreen() {
                 if (tab == "ISO" && current.manual) Ruler(isos.map { "$it" }, isos.indices.minBy { kotlin.math.abs(isos[it] - iso) }, !busy, accent, textColor) { iso = isos[it].toFloat() }
                 if (tab == "WB") Ruler((23..100).map { "${it * 100}" }, wb / 100 - 23, !busy, accent, textColor) { wb = (it + 23) * 100 }
                 if (tab == "FOCUS" && current.minFocus > 0f) Ruler(List(41) { if (it == 0) "∞" else "%.2f".format(current.minFocus * it / 40) }, (focus / current.minFocus * 40).roundToInt(), !busy, accent, textColor) { focus = current.minFocus * it / 40 }
+                if (tab == "FOCUS" && starAssist) Text("Arahkan ke bintang terang; titik bertanda membantu menemukan bintang. Geser fokus sampai nilai ketajaman mencapai puncak.", color = textColor.copy(alpha = 0.8f), fontSize = 11.sp)
 
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                     chip("WB", if (current.exactKelvin) "$wb" else "≈$wb", tab == "WB") { tab = "WB" }
