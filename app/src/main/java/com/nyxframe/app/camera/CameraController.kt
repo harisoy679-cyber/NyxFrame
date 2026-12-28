@@ -302,7 +302,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 if (stamp == null || image.timestamp == stamp) break
                 image.close()
             }
-            image.use { if (raw) saveSingleDng(it, result, seconds, iso) else saveSingleJpeg(it) }
+            image.use { if (raw) saveSingleDng(it, result) else saveSingleJpeg(it) }
         } catch (e: Throwable) {
             "Gagal: ${e.message}"
         }
@@ -368,68 +368,26 @@ class CameraController(private val context: Context, lens: Int = 0) {
         return indices
     }
 
-    private fun saveSingleDng(image: Image, result: TotalCaptureResult, seconds: Double, iso: Int): String {
+    /**
+     * Jalur cepat foto tunggal: serahkan Image RAW langsung ke implementasi native
+     * DngCreator. Hindari pemindaian/interpolasi jutaan piksel pada thread kamera.
+     * Koreksi hot-pixel hardware tetap diminta pada CaptureRequest.
+     */
+    private fun saveSingleDng(image: Image, result: TotalCaptureResult): String {
         val rotation = when (chars.get(CameraCharacteristics.SENSOR_ORIENTATION)) {
             90 -> ExifInterface.ORIENTATION_ROTATE_90
             180 -> ExifInterface.ORIENTATION_ROTATE_180
             270 -> ExifInterface.ORIENTATION_ROTATE_270
             else -> ExifInterface.ORIENTATION_NORMAL
         }
-        // Thumbnail dibuat dulu, sebelum buffer dibaca oleh DngCreator.
-        val plane = image.planes[0]
-        val data = plane.buffer.duplicate().order(ByteOrder.nativeOrder())
-        val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)!!
-        val black = FloatArray(4) { pattern.getOffsetForIndex(it % 2, it / 2).toFloat() }
-        val white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)!!
-        fun sensorRawAt(x: Int, y: Int): Int =
-            data.getShort(y * plane.rowStride + x * plane.pixelStride).toInt() and 0xffff
-        val darkFrame = loadDarkFrame(seconds, iso, image.width, image.height)
-        fun rawAt(x: Int, y: Int): Int {
-            val rawValue = sensorRawAt(x, y)
-            val dark = darkFrame?.get(y * image.width + x)?.toInt()?.and(0xffff) ?: return rawValue
-            val blackLevel = black[(y and 1) * 2 + (x and 1)].toInt()
-            return (rawValue - (dark - blackLevel).coerceAtLeast(0)).coerceAtLeast(blackLevel)
-        }
-        val hotPixels = hotPixelIndices(image.width, image.height, result, ::rawAt) { x, y ->
-            black[(y and 1) * 2 + (x and 1)].toInt()
-        }
-        fun corrected(i: Int): Int {
-            val x = i % image.width
-            val y = i / image.width
-            if (i !in hotPixels || x < 2 || y < 2 || x >= image.width - 2 || y >= image.height - 2)
-                return rawAt(x, y)
-            val neighbors = intArrayOf(rawAt(x - 2, y), rawAt(x + 2, y), rawAt(x, y - 2), rawAt(x, y + 2))
-            neighbors.sort()
-            return (neighbors[1] + neighbors[2]) / 2
-        }
-        val small = makeRawThumbnail(image.width, image.height, ::corrected, black, white, result)
         val saved = save("dng", "image/x-adobe-dng") { stream ->
             DngCreator(chars, result).use { creator ->
                 creator.setOrientation(rotation)
-                var position = 0L
-                val pixels = object : java.io.InputStream() {
-                    override fun read(): Int {
-                        if (position >= image.width.toLong() * image.height * 2L) return -1
-                        val v = corrected((position / 2).toInt())
-                        val byte = if (position % 2L == 0L) v and 255 else v shr 8
-                        position++
-                        return byte
-                    }
-                    override fun read(b: ByteArray, off: Int, len: Int): Int {
-                        if (position >= image.width.toLong() * image.height * 2L) return -1
-                        var count = 0
-                        while (count < len) {
-                            val next = read()
-                            if (next < 0) break
-                            b[off + count++] = next.toByte()
-                        }
-                        return count
-                    }
-                }
-                creator.writeInputStream(stream, Size(image.width, image.height), pixels, 0)
+                creator.writeImage(stream, image)
             }
         }
-        thumbnail = rotateThumbnail(small)
+        // Hindari pemrosesan thumbnail full-resolution setelah rana selesai.
+        thumbnail = null
         return saved
     }
 
