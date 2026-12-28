@@ -331,6 +331,9 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 if (x in 2 until width - 2 && y in 2 until height - 2)
                     indices.add(y * width + x)
             }
+            // Bila kamera menyediakan peta resmi (termasuk peta kosong), percayai
+            // metadata sensor. Hindari pemindaian jutaan piksel yang memperlambat DNG.
+            return indices
         }
 
         if (width < 5 || height < 5) return indices
@@ -740,11 +743,20 @@ class CameraController(private val context: Context, lens: Int = 0) {
                     }
                     override fun read(b: ByteArray, off: Int, len: Int): Int {
                         if (position >= w * h * 2L) return -1
-                        var count = 0
-                        while (count < len) {
-                            val next = read()
-                            if (next < 0) break
-                            b[off + count++] = next.toByte()
+                        if (len == 0) return 0
+                        val count = minOf(len.toLong(), w * h * 2L - position).toInt()
+                        val end = off + count
+                        var out = off
+                        while (out + 1 < end) {
+                            val v = value((position / 2).toInt())
+                            b[out++] = (v and 255).toByte()
+                            b[out++] = (v ushr 8).toByte()
+                            position += 2
+                        }
+                        if (out < end) {
+                            val v = value((position / 2).toInt())
+                            b[out] = (v and 255).toByte()
+                            position++
                         }
                         return count
                     }
