@@ -187,6 +187,8 @@ class CameraController(private val context: Context, lens: Int = 0) {
         if (raw) set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
         if (chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES)?.contains(CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY) == true)
             set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
+        if (raw && chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_HOT_PIXEL_MAP_MODES)?.contains(true) == true)
+            set(CaptureRequest.STATISTICS_HOT_PIXEL_MAP_MODE, true)
         if (minFocus > 0f) {
             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
@@ -233,6 +235,22 @@ class CameraController(private val context: Context, lens: Int = 0) {
         }
     }
 
+    /** Sensor-reported defective pixels, mapped from the sensor pixel array to this RAW frame. */
+    private fun hotPixelIndices(width: Int, height: Int, result: TotalCaptureResult): Set<Int> {
+        val points = result.get(CaptureResult.STATISTICS_HOT_PIXEL_MAP) ?: return emptySet()
+        if (points.isEmpty()) return emptySet()
+        val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE) ?: return emptySet()
+        if (sensorSize.width <= 0 || sensorSize.height <= 0) return emptySet()
+        val indices = HashSet<Int>(points.size * 2)
+        for (point in points) {
+            val x = (point.x.toLong() * width / sensorSize.width).toInt()
+            val y = (point.y.toLong() * height / sensorSize.height).toInt()
+            if (x in 2 until width - 2 && y in 2 until height - 2)
+                indices.add(y * width + x)
+        }
+        return indices
+    }
+
     private fun saveSingleDng(image: Image, result: TotalCaptureResult): String {
         val rotation = when (chars.get(CameraCharacteristics.SENSOR_ORIENTATION)) {
             90 -> ExifInterface.ORIENTATION_ROTATE_90
@@ -246,11 +264,44 @@ class CameraController(private val context: Context, lens: Int = 0) {
         val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)!!
         val black = FloatArray(4) { pattern.getOffsetForIndex(it % 2, it / 2).toFloat() }
         val white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)!!
-        val small = makeRawThumbnail(image.width, image.height,
-            { i -> data.getShort(i / image.width * plane.rowStride + i % image.width * plane.pixelStride).toInt() and 0xffff },
-            black, white, result)
+        val hotPixels = hotPixelIndices(image.width, image.height, result)
+        fun rawAt(x: Int, y: Int): Int =
+            data.getShort(y * plane.rowStride + x * plane.pixelStride).toInt() and 0xffff
+        fun corrected(i: Int): Int {
+            val x = i % image.width
+            val y = i / image.width
+            if (i !in hotPixels || x < 2 || y < 2 || x >= image.width - 2 || y >= image.height - 2)
+                return rawAt(x, y)
+            val neighbors = intArrayOf(rawAt(x - 2, y), rawAt(x + 2, y), rawAt(x, y - 2), rawAt(x, y + 2))
+            neighbors.sort()
+            return (neighbors[1] + neighbors[2]) / 2
+        }
+        val small = makeRawThumbnail(image.width, image.height, ::corrected, black, white, result)
         val saved = save("dng", "image/x-adobe-dng") { stream ->
-            DngCreator(chars, result).use { it.setOrientation(rotation); it.writeImage(stream, image) }
+            DngCreator(chars, result).use { creator ->
+                creator.setOrientation(rotation)
+                var position = 0L
+                val pixels = object : java.io.InputStream() {
+                    override fun read(): Int {
+                        if (position >= image.width.toLong() * image.height * 2L) return -1
+                        val v = corrected((position / 2).toInt())
+                        val byte = if (position % 2L == 0L) v and 255 else v shr 8
+                        position++
+                        return byte
+                    }
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        if (position >= image.width.toLong() * image.height * 2L) return -1
+                        var count = 0
+                        while (count < len) {
+                            val next = read()
+                            if (next < 0) break
+                            b[off + count++] = next.toByte()
+                        }
+                        return count
+                    }
+                }
+                creator.writeInputStream(stream, Size(image.width, image.height), pixels, 0)
+            }
         }
         thumbnail = rotateThumbnail(small)
         return saved
@@ -518,10 +569,20 @@ class CameraController(private val context: Context, lens: Int = 0) {
         val black = FloatArray(4) { dynamic?.get(it) ?: pattern.getOffsetForIndex(it % 2, it / 2).toFloat() }
         val white = result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)
             ?: chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)!!
-        fun value(i: Int): Int {
+        val hotPixels = hotPixelIndices(w, h, result)
+        fun baseValue(i: Int): Int {
             val v = if (brighten) sum[i] - Math.round(black[(i / w % 2) * 2 + i % w % 2] * (n - 1))
                 else (sum[i] + n / 2) / n
             return v.coerceIn(0, white)
+        }
+        fun value(i: Int): Int {
+            val x = i % w
+            val y = i / w
+            if (i !in hotPixels || x < 2 || y < 2 || x >= w - 2 || y >= h - 2)
+                return baseValue(i)
+            val neighbors = intArrayOf(baseValue(i - 2), baseValue(i + 2), baseValue(i - 2 * w), baseValue(i + 2 * w))
+            neighbors.sort()
+            return (neighbors[1] + neighbors[2]) / 2
         }
         val rotation = when (chars.get(CameraCharacteristics.SENSOR_ORIENTATION)) {
             90 -> ExifInterface.ORIENTATION_ROTATE_90
