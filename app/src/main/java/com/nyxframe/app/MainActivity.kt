@@ -233,8 +233,7 @@ private fun CameraScreen() {
             }
             chip("FORMAT", if (camera?.raw == false) "JPEG" else "RAW", false) { }
             chip("BURST", if (timed) "${if (counts[countIndex] == 0) "∞" else counts[countIndex]} • ${interval}s" else "OFF", timed) {
-                if (!timed) timed = true
-                burstPanel = true
+                                burstPanel = true
             }
         }
 
@@ -242,12 +241,18 @@ private fun CameraScreen() {
             Column(Modifier.fillMaxWidth().background(panel, RoundedCornerShape(24.dp)).padding(16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("Burst berwaktu", color = textColor, fontSize = 18.sp)
-                chip("STATUS", if (timed) "AKTIF" else "MATI", timed) { timed = !timed }
-                Text("Jumlah foto", color = textColor, fontSize = 12.sp)
+                                Text("Jumlah foto", color = textColor, fontSize = 12.sp)
                 Ruler(counts.map { if (it == 0) "∞" else "$it" }, countIndex, true, accent, textColor) { countIndex = it }
                 Text("Jeda antar foto (detik)", color = textColor, fontSize = 12.sp)
                 Ruler((1..60).map { "$it" }, interval - 1, true, accent, textColor) { interval = it + 1 }
-                chip("", "SELESAI", true) { burstPanel = false }
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = { timed = true; burstPanel = false }, modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color.Black)) {
+                    Text("AKTIFKAN BURST")
+                }
+                OutlinedButton(onClick = { timed = false; burstPanel = false }, modifier = Modifier.fillMaxWidth()) {
+                    Text("MATIKAN BURST", color = textColor)
+                }
             }
         }
         if (settings) Dialog(
