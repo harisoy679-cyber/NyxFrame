@@ -120,15 +120,6 @@ class CameraController(private val context: Context, lens: Int = 0) {
             }, handler)
         }
         reader = createReader(size)
-        if (raw) {
-            // Output JPEG terpisah untuk burst cepat.
-            val jpeg = map.getOutputSizes(ImageFormat.JPEG).maxByOrNull { it.width.toLong() * it.height }!!
-            jpegReader = ImageReader.newInstance(jpeg.width, jpeg.height, ImageFormat.JPEG, 3).apply {
-                setOnImageAvailableListener({ r ->
-                    try { r.acquireNextImage()?.let { if (closed || !jpegs.offer(it)) it.close() } } catch (_: IllegalStateException) {}
-                }, handler)
-            }
-        }
         manager.openCamera(id, object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
                 if (closed) {
@@ -209,34 +200,69 @@ class CameraController(private val context: Context, lens: Int = 0) {
         }
     }
 
-    private fun jpegTarget() = jpegReader ?: if (!raw) reader else null
-
     /** Burst cepat hanya bila satu eksposur cukup, tanpa stacking. */
-    fun canSnap(seconds: Double) = jpegTarget() != null && (!manual || seconds <= maxExposure)
+    fun canSnap(seconds: Double) = !manual || seconds <= maxExposure
 
-    /** Satu JPEG dengan pengaturan Pro; live view tetap berjalan. */
+    /** Satu foto dengan pengaturan Pro: DNG bila HP mendukung RAW. Live view tetap berjalan. */
     fun snap(seconds: Double, iso: Int, focus: Float): String {
         val s = session ?: return "Gagal: kamera belum siap"
-        val target = jpegTarget() ?: return "Gagal: burst tidak didukung"
-        val queue = if (raw) jpegs else images
+        val output = reader ?: return "Gagal: kamera belum siap"
         return try {
-            while (true) (queue.poll() ?: break).close()
+            while (true) (images.poll() ?: break).close()
             val request = device!!.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(target.surface)
+                addTarget(output.surface)
                 apply((seconds * 1e9).toLong(), iso, focus)
-                set(CaptureRequest.JPEG_ORIENTATION, chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
+                if (!raw) set(CaptureRequest.JPEG_ORIENTATION, chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
             }.build()
-            s.capture(request, null, handler)
-            val image = queue.poll((maxExposure * 2 + 5).toLong(), TimeUnit.SECONDS)
-                ?: throw IllegalStateException("foto tidak diterima")
-            val bytes = image.use { val b = it.planes[0].buffer; ByteArray(b.remaining()).also { out -> b.get(out) } }
-            val saved = save("jpg", "image/jpeg") { it.write(bytes) }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = 8 })
-                ?.let { thumbnail = rotateThumbnail(it) }
-            saved
-        } catch (e: Exception) {
+            val results = LinkedBlockingQueue<TotalCaptureResult>()
+            s.capture(request, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(cs: CameraCaptureSession, r: CaptureRequest, t: TotalCaptureResult) { results.put(t) }
+            }, handler)
+            val wait = (maxExposure * 2 + 5).toLong()
+            val result = results.poll(wait, TimeUnit.SECONDS) ?: throw IllegalStateException("metadata tidak diterima")
+            val stamp = result.get(CaptureResult.SENSOR_TIMESTAMP)
+            var image: Image
+            while (true) {
+                image = images.poll(wait, TimeUnit.SECONDS) ?: throw IllegalStateException("foto tidak diterima")
+                if (stamp == null || image.timestamp == stamp) break
+                image.close()
+            }
+            image.use { if (raw) saveSingleDng(it, result) else saveSingleJpeg(it) }
+        } catch (e: Throwable) {
             "Gagal: ${e.message}"
         }
+    }
+
+    private fun saveSingleDng(image: Image, result: TotalCaptureResult): String {
+        val rotation = when (chars.get(CameraCharacteristics.SENSOR_ORIENTATION)) {
+            90 -> ExifInterface.ORIENTATION_ROTATE_90
+            180 -> ExifInterface.ORIENTATION_ROTATE_180
+            270 -> ExifInterface.ORIENTATION_ROTATE_270
+            else -> ExifInterface.ORIENTATION_NORMAL
+        }
+        // Thumbnail dibuat dulu, sebelum buffer dibaca oleh DngCreator.
+        val plane = image.planes[0]
+        val data = plane.buffer.duplicate().order(ByteOrder.nativeOrder())
+        val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)!!
+        val black = FloatArray(4) { pattern.getOffsetForIndex(it % 2, it / 2).toFloat() }
+        val white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)!!
+        val small = makeRawThumbnail(image.width, image.height,
+            { i -> data.getShort(i / image.width * plane.rowStride + i % image.width * plane.pixelStride).toInt() and 0xffff },
+            black, white, result)
+        val saved = save("dng", "image/x-adobe-dng") { stream ->
+            DngCreator(chars, result).use { it.setOrientation(rotation); it.writeImage(stream, image) }
+        }
+        thumbnail = rotateThumbnail(small)
+        return saved
+    }
+
+    private fun saveSingleJpeg(image: Image): String {
+        val buffer = image.planes[0].buffer
+        val bytes = ByteArray(buffer.remaining()).also { buffer.get(it) }
+        val saved = save("jpg", "image/jpeg") { it.write(bytes) }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = 8 })
+            ?.let { thumbnail = rotateThumbnail(it) }
+        return saved
     }
 
     /** Gain putih untuk suhu tertentu, dari kalibrasi warna sensor (metode DNG). Null bila tidak tersedia. */
