@@ -44,7 +44,11 @@ class CameraController(private val context: Context, lens: Int = 0) {
     val lenses = ids.size
     private val id = ids[Math.floorMod(lens, ids.size)]
     var kelvin = 5500
-    var thumbnail: Bitmap? = null
+    @Volatile var thumbnail: Bitmap? = null
+    // Penyimpanan di latar belakang: maksimal 2 foto menunggu agar memori aman.
+    @Volatile var onSaved: ((String) -> Unit)? = null
+    private val saver = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val slots = java.util.concurrent.Semaphore(2)
     @Volatile var lastSavedUri: Uri? = null
     private var transform: android.hardware.camera2.params.ColorSpaceTransform? = null
     var align = true
@@ -107,7 +111,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
         val standard = (map.getOutputSizes(format) ?: emptyArray()).filter { it.width.toLong() * it.height <= limit }
             .maxByOrNull { it.width.toLong() * it.height }
         var current: Size = size
-        fun createReader(target: Size) = ImageReader.newInstance(target.width, target.height, format, 2).apply {
+        fun createReader(target: Size) = ImageReader.newInstance(target.width, target.height, format, 4).apply {
             setOnImageAvailableListener({ r ->
                 if (closed) {
                     try { r.acquireNextImage()?.close() } catch (_: Exception) {}
@@ -302,7 +306,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 if (stamp == null || image.timestamp == stamp) break
                 image.close()
             }
-            image.use { if (raw) saveSingleDng(it, result) else saveSingleJpeg(it) }
+            saveLater(image, result)
         } catch (e: Throwable) {
             "Gagal: ${e.message}"
         }
@@ -336,35 +340,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
             return indices
         }
 
-        if (width < 5 || height < 5) return indices
-        val neighbors = IntArray(8)
-        for (y in 2 until height - 2) {
-            for (x in 2 until width - 2) {
-                val center = pixelAt(x, y)
-                var k = 0
-                for (dy in -2..2 step 2) for (dx in -2..2 step 2) {
-                    if (dx != 0 || dy != 0) neighbors[k++] = pixelAt(x + dx, y + dy)
-                }
-                neighbors.sort()
-                val median = (neighbors[3] + neighbors[4]) / 2
-                val peak = neighbors[7]
-                val black = blackAt(x, y)
-                val threshold = maxOf(72, (8.0 * kotlin.math.sqrt((median - black).coerceAtLeast(1).toDouble())).toInt())
-                if (center - median <= threshold || center - peak <= threshold / 2) continue
-
-                // Hindari mengganti inti detail/bintang yang punya dukungan pada
-                // piksel CFA tetangga. Pemeriksaan ini sengaja konservatif.
-                var supported = false
-                for (dy in -1..1) for (dx in -1..1) {
-                    if (dx == 0 && dy == 0) continue
-                    if (pixelAt(x + dx, y + dy) - blackAt(x + dx, y + dy) > threshold * 0.4) {
-                        supported = true
-                        break
-                    }
-                }
-                if (!supported) indices.add(y * width + x)
-            }
-        }
+        // Tanpa peta dari sensor, andalkan koreksi hot pixel hardware agar simpan tetap cepat.
         return indices
     }
 
@@ -380,15 +356,42 @@ class CameraController(private val context: Context, lens: Int = 0) {
             270 -> ExifInterface.ORIENTATION_ROTATE_270
             else -> ExifInterface.ORIENTATION_NORMAL
         }
+        // Thumbnail hanya mengambil sebagian kecil piksel, jadi cepat.
+        val plane = image.planes[0]
+        val data = plane.buffer.duplicate().order(ByteOrder.nativeOrder())
+        val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)!!
+        val black = FloatArray(4) { pattern.getOffsetForIndex(it % 2, it / 2).toFloat() }
+        val white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)!!
+        val small = makeRawThumbnail(image.width, image.height,
+            { i -> data.getShort(i / image.width * plane.rowStride + i % image.width * plane.pixelStride).toInt() and 0xffff },
+            black, white, result)
         val saved = save("dng", "image/x-adobe-dng") { stream ->
             DngCreator(chars, result).use { creator ->
                 creator.setOrientation(rotation)
                 creator.writeImage(stream, image)
             }
         }
-        // Hindari pemrosesan thumbnail full-resolution setelah rana selesai.
-        thumbnail = null
+        thumbnail = rotateThumbnail(small)
         return saved
+    }
+
+    /** Rana langsung bebas; file ditulis oleh thread terpisah. */
+    private fun saveLater(image: Image, result: TotalCaptureResult): String {
+        slots.acquire()
+        val job = Runnable {
+            val message = try {
+                val start = SystemClock.elapsedRealtime()
+                val saved = image.use { if (raw) saveSingleDng(it, result) else saveSingleJpeg(it) }
+                saved + " • disimpan %.1fs".format((SystemClock.elapsedRealtime() - start) / 1000.0)
+            } catch (e: Throwable) {
+                "Gagal menyimpan: ${e.message}"
+            } finally {
+                slots.release()
+            }
+            onSaved?.invoke(message)
+        }
+        if (saver.isShutdown) job.run() else saver.execute(job)
+        return "Foto diambil, menyimpan…"
     }
 
     private fun saveSingleJpeg(image: Image): String {
@@ -572,6 +575,8 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 direct = null
                 val (image, result) = first ?: shot(active, wait) ?: throw IllegalStateException("frame $n tidak diterima")
                 exposed += result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                if (raw && total == 1 && !darkFrameFile(chunk, iso, image.width, image.height).isFile)
+                    return saveLater(image, result)
                 image.use {
                     w = it.width
                     h = it.height
@@ -709,7 +714,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
         fun value(i: Int): Int {
             val x = i % w
             val y = i / w
-            if (i !in hotPixels || x < 2 || y < 2 || x >= w - 2 || y >= h - 2)
+            if (hotPixels.isEmpty() || i !in hotPixels || x < 2 || y < 2 || x >= w - 2 || y >= h - 2)
                 return baseValue(i)
             val neighbors = intArrayOf(baseValue(i - 2), baseValue(i + 2), baseValue(i - 2 * w), baseValue(i + 2 * w))
             neighbors.sort()
@@ -879,7 +884,8 @@ class CameraController(private val context: Context, lens: Int = 0) {
             val image = images.poll() ?: break
             try { image.close() } catch (_: Exception) {}
         }
-        try { oldReader?.close() } catch (_: Exception) {}
+        saver.execute { try { oldReader?.close() } catch (_: Exception) {} }
+        saver.shutdown()
         try { oldPreview?.release() } catch (_: Exception) {}
         thread.quitSafely()
     }
