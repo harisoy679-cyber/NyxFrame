@@ -56,8 +56,6 @@ class CameraController(private val context: Context, lens: Int = 0) {
     private var stars = listOf<Pair<Int, Int>>()
     private var dx = 0
     private var dy = 0
-    // Rotasi relatif bidang bintang terhadap frame referensi (radian).
-    private var starRotation = 0.0
     private val chars = manager.getCameraCharacteristics(id)
     private val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
     private val postProcessing = CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING in caps
@@ -498,7 +496,6 @@ class CameraController(private val context: Context, lens: Int = 0) {
         stars = emptyList()
         dx = 0
         dy = 0
-        starRotation = 0.0
         var sum: IntArray? = null
         var w = 0
         var h = 0
@@ -618,25 +615,12 @@ class CameraController(private val context: Context, lens: Int = 0) {
                         // Jalur merge utama dibuat inline agar tidak memanggil fungsi px()
                         // dan CameraCharacteristics untuk setiap sampel RAW (jutaan kali).
                         val maxOffset = data.limit() - 2
-                        val centerX = (w - 1) * 0.5
-                        val centerY = (h - 1) * 0.5
-                        val cosA = kotlin.math.cos(starRotation)
-                        val sinA = kotlin.math.sin(starRotation)
                         for (y in 0 until h) {
-                            // Transform dihitung per sel Bayer 2x2 agar kanal CFA tetap sewarna.
-                            val cellY = y and -2
+                            val sourceY = if (y + dy in 0 until h) y + dy else y
+                            val sourceRow = base + sourceY * rowStride
                             val targetRow = y * w
                             for (x in 0 until w) {
-                                val cellX = x and -2
-                                val rx = cellX - centerX
-                                val ry = cellY - centerY
-                                val mappedX = centerX + cosA * rx - sinA * ry + dx
-                                val mappedY = centerY + sinA * rx + cosA * ry + dy
-                                val sourceX = ((kotlin.math.round(mappedX / 2.0).toInt() * 2) + (x and 1))
-                                    .coerceIn(x and 1, w - 1 - ((w - 1 - (x and 1)) and 1))
-                                val sourceY = ((kotlin.math.round(mappedY / 2.0).toInt() * 2) + (y and 1))
-                                    .coerceIn(y and 1, h - 1 - ((h - 1 - (y and 1)) and 1))
-                                val sourceRow = base + sourceY * rowStride
+                                val sourceX = if (x + dx in 0 until w) x + dx else x
                                 val offset = sourceRow + sourceX * pixelStride
                                 if (offset < base || offset > maxOffset)
                                     throw IllegalStateException("Buffer RAW tidak lengkap")
@@ -698,52 +682,18 @@ class CameraController(private val context: Context, lens: Int = 0) {
         return found.sortedByDescending { it.third }.take(200).map { it.first to it.second }
     }
 
-    /**
-     * Estimasi pergeseran dan rotasi bidang bintang terhadap frame pertama.
-     * Pencarian memakai sampel CFA 2x2, sehingga pengukuran tidak mencampur
-     * warna Bayer. Rotasi dibatasi agar frame buruk tidak menggeser hasil jauh.
-     */
     private fun track(w: Int, h: Int, px: (Int, Int) -> Int) {
-        if (stars.size < 8) return
-        val centerX = (w - 1) * 0.5
-        val centerY = (h - 1) * 0.5
-        var best = Long.MIN_VALUE
-        var bestX = dx
-        var bestY = dy
-        var bestRotation = starRotation
-        // Pencarian lokal: ±8 px dan ±2° dari estimasi frame sebelumnya.
-        for (angleStep in -4..4) {
-            val angle = starRotation + Math.toRadians(angleStep * 0.5)
-            val c = kotlin.math.cos(angle)
-            val s = kotlin.math.sin(angle)
-            for (oy in dy - 8..dy + 8 step 2) {
-                for (ox in dx - 8..dx + 8 step 2) {
-                    var score = 0L
-                    var valid = 0
-                    for ((x, y) in stars) {
-                        val rx = x - centerX
-                        val ry = y - centerY
-                        val sx = (centerX + c * rx - s * ry + ox).toInt() and -2
-                        val sy = (centerY + s * rx + c * ry + oy).toInt() and -2
-                        if (sx >= 0 && sy >= 0 && sx + 1 < w && sy + 1 < h) {
-                            score += block(sx, sy, px).toLong()
-                            valid++
-                        }
-                    }
-                    if (valid >= stars.size * 3 / 4 && score > best) {
-                        best = score
-                        bestX = ox
-                        bestY = oy
-                        bestRotation = angle
-                    }
-                }
-            }
+        if (stars.size < 10) return
+        var best = -1L
+        var bx = dx
+        var by = dy
+        for (oy in dy - 8..dy + 8 step 2) for (ox in dx - 8..dx + 8 step 2) {
+            var score = 0L
+            for ((x, y) in stars) if (x + ox in 0 until w - 1 && y + oy in 0 until h - 1) score += block(x + ox, y + oy, px)
+            if (score > best) { best = score; bx = ox; by = oy }
         }
-        if (best != Long.MIN_VALUE) {
-            dx = bestX
-            dy = bestY
-            starRotation = bestRotation
-        }
+        dx = bx
+        dy = by
     }
 
     private fun saveDng(sum: IntArray, w: Int, h: Int, n: Int, brighten: Boolean, result: TotalCaptureResult): String {
