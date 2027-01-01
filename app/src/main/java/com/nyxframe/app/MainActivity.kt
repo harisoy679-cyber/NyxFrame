@@ -80,8 +80,8 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private val speeds = listOf(1 / 30.0, 1 / 15.0, 1 / 8.0, 0.25, 0.5) + (1..30).map { it.toDouble() } + 45.0 + 50.0 + 55.0 + 60.0
-private fun label(s: Double) = if (s < 1) "1/${(1 / s).roundToInt()}" else "${s.toInt()}s"
+private val speeds = (listOf(1 / 30.0, 1 / 15.0, 1 / 8.0, 0.25, 0.5, 2.5) + (1..30).map { it.toDouble() } + 45.0 + 50.0 + 55.0 + 60.0).sorted()
+private fun label(s: Double) = if (s < 1) "1/${(1 / s).roundToInt()}" else if (s == 2.5) "2.5s" else "${s.toInt()}s"
 
 @Composable
 private fun CameraScreen() {
