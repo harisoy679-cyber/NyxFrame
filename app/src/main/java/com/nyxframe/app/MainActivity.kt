@@ -454,7 +454,8 @@ private fun CameraScreen() {
             Text(status, color = accent, fontSize = 12.sp, letterSpacing = 1.sp)
             camera?.let { current ->
                 val isos = (listOf(50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000, 12800)
-                    .filter { it in current.minIso..current.maxIso } + current.minIso + current.maxIso).distinct().sorted()
+                    .filter { it in current.minIso..current.maxIso } + current.minIso + current.maxIso +
+                    (if (current.raw) listOf(current.maxIso * 2, current.maxIso * 4) else emptyList())).distinct().sorted()
 
                 if (tab == "SPEED" && current.manual) Ruler(speeds.map(::label), speed, !busy, accent, textColor) { speed = it }
                 if (tab == "ISO" && current.manual) Ruler(isos.map { "$it" }, isos.indices.minBy { kotlin.math.abs(isos[it] - iso) }, !busy, accent, textColor) { iso = isos[it].toFloat() }
@@ -550,7 +551,7 @@ private fun CameraScreen() {
                                         ring.animateTo(1f, tween((speeds[speed] * 1000).toInt().coerceAtLeast(300), easing = LinearEasing))
                                     }
                                     val result = withContext(Dispatchers.IO) {
-                                        if (current.canSnap(speeds[speed])) current.snap(speeds[speed], iso.toInt(), focus)
+                                        if (current.canSnap(speeds[speed]) && iso <= current.maxIso) current.snap(speeds[speed], iso.toInt(), focus)
                                         else current.capture(speeds[speed], iso.toInt(), focus, brighten) { frame, frames ->
                                             Handler(Looper.getMainLooper()).post { if (running) status = "$label • frame $frame/$frames" }
                                         }
