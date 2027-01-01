@@ -491,6 +491,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
     }
 
     fun capture(seconds: Double, iso: Int, focus: Float, brighten: Boolean, onProgress: (Int, Int) -> Unit): String {
+        val gain = maxOf(1f, iso / maxIso.toFloat())
         val s = session ?: return "Kamera belum siap"
         var total = frames(seconds)
         stars = emptyList()
@@ -575,7 +576,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 direct = null
                 val (image, result) = first ?: shot(active, wait) ?: throw IllegalStateException("frame $n tidak diterima")
                 exposed += result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
-                if (raw && total == 1 && !darkFrameFile(chunk, iso, image.width, image.height).isFile)
+                if (raw && total == 1 && gain == 1f && !darkFrameFile(chunk, iso, image.width, image.height).isFile)
                     return saveLater(image, result)
                 image.use {
                     w = it.width
@@ -589,7 +590,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
                         val pixelStride = plane.pixelStride
                         if (darkFrame == null) {
                             val partsForDark = kotlin.math.ceil(seconds / 30.0).toInt().coerceAtLeast(1)
-                            darkFrame = loadDarkFrame(seconds / partsForDark, iso, w, h)
+                            darkFrame = loadDarkFrame(seconds / partsForDark, iso.coerceIn(minIso, maxIso), w, h)
                         }
                         val darkValues = darkFrame
                         val blackPattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
@@ -656,7 +657,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
                 last = result
                 onProgress(n, total)
             }
-            val saved = if (raw) saveDng(sum!!, w, h, total, sumLight, last!!) else saveJpeg(sum!!, w, h, total, sumLight)
+            val saved = if (raw) saveDng(sum!!, w, h, total, sumLight, last!!, gain) else saveJpeg(sum!!, w, h, total, sumLight)
             // Laporkan jumlah waktu eksposur yang benar-benar dikembalikan sensor.
             return saved + " %.1f MP".format(w * h / 1e6) + " (${total} frame, total sensor ${"%.1f".format(exposed / 1e9)}s dari ${"%.1f".format(seconds)}s)"
         } catch (e: Throwable) {
@@ -696,7 +697,7 @@ class CameraController(private val context: Context, lens: Int = 0) {
         dy = by
     }
 
-    private fun saveDng(sum: IntArray, w: Int, h: Int, n: Int, brighten: Boolean, result: TotalCaptureResult): String {
+    private fun saveDng(sum: IntArray, w: Int, h: Int, n: Int, brighten: Boolean, result: TotalCaptureResult, gain: Float): String {
         val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)!!
         // Level per frame lebih akurat daripada nilai statis, bila perangkat melaporkannya.
         val dynamic = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
@@ -706,7 +707,8 @@ class CameraController(private val context: Context, lens: Int = 0) {
         fun baseValue(i: Int): Int {
             val v = if (brighten) sum[i] - Math.round(black[(i / w % 2) * 2 + i % w % 2] * (n - 1))
                 else (sum[i] + n / 2) / n
-            return v.coerceIn(0, white)
+            val b = black[(i / w % 2) * 2 + i % w % 2]
+            return (b + (v - b) * gain).toInt().coerceIn(0, white)
         }
         val hotPixels = hotPixelIndices(w, h, result, { x, y -> baseValue(y * w + x) }) { x, y ->
             black[(y and 1) * 2 + (x and 1)].toInt()
